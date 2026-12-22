@@ -1,11 +1,67 @@
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:app_database/services/sunat_service.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:app_database/core/utils/sunat_pdf_generator.dart';
+import 'package:intl/intl.dart';
 import 'package:printing/printing.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
+
 import '../../core/theme/app_colors.dart';
+import '../../core/utils/sunat_pdf_generator.dart';
+import '../../services/sunat_service.dart';
+import 'emitir_comprobante_modal.dart';
+
+class _GrupoGuiaFacturable {
+  final String keyId; // cotizacion.id si existe, si no venta.id o guia.id
+  final Map<String, dynamic>? cotizacion;
+  final Map<String, dynamic>? venta;
+  final List<Map<String, dynamic>> guias;
+  final int cantidadViajes;
+  final double volumenDespachado;
+  final List<String> candidateIds;
+  Map<String, dynamic>? factura;
+
+  _GrupoGuiaFacturable({
+    required this.keyId,
+    this.cotizacion,
+    this.venta,
+    required this.guias,
+    required this.cantidadViajes,
+    required this.volumenDespachado,
+    required this.candidateIds,
+    this.factura,
+  });
+
+  String get clienteNombre =>
+      (cotizacion?['cliente_nombre'] ??
+              venta?['nombre_razon_social'] ??
+              (guias.isNotEmpty ? guias.first['cliente_nombre'] : null) ??
+              'Sin cliente')
+          .toString();
+
+  String get clienteDoc =>
+      (cotizacion?['cliente_documento'] ??
+              venta?['dni_ruc'] ??
+              (guias.isNotEmpty ? guias.first['cliente_documento'] : null) ??
+              '')
+          .toString();
+
+  String get referenciaOrden =>
+      (cotizacion?['numero_cotizacion'] ?? venta?['orden_pedido'] ?? '').toString().trim();
+
+  double get montoEstimado {
+    if (factura != null && ((factura!['monto_total'] ?? 0) as num).toDouble() > 0) {
+      return ((factura!['monto_total'] ?? 0) as num).toDouble();
+    }
+    if (cotizacion != null) {
+      final items = cotizacion!['cotizacion_items'] as List? ?? [];
+      return SunatService.calcularTotalCotizacion(cotizacion!, items);
+    }
+    return 0.0;
+  }
+
+  String get guiasResumen =>
+      guias.map((g) => SunatService.formatearGuia(g)).where((s) => s.isNotEmpty).join(', ');
+}
 
 class FacturacionSunatPage extends StatefulWidget {
   const FacturacionSunatPage({super.key});
@@ -14,394 +70,904 @@ class FacturacionSunatPage extends StatefulWidget {
   State<FacturacionSunatPage> createState() => _FacturacionSunatPageState();
 }
 
-class _FacturacionSunatPageState extends State<FacturacionSunatPage> with SingleTickerProviderStateMixin {
+class _FacturacionSunatPageState extends State<FacturacionSunatPage>
+    with SingleTickerProviderStateMixin {
   final _supabase = Supabase.instance.client;
   final SunatService _sunatService = SunatService();
+  final _fmt = NumberFormat('#,##0.00', 'es_PE');
+  final _searchCtrl = TextEditingController();
+
   late TabController _tabController;
-  
+
   bool _isLoading = false;
-  List<dynamic> _pendientes = [];
-  List<dynamic> _emitidas = [];
-  List<dynamic> _conError = [];
-  
+  String _searchQuery = '';
+  bool _incluirRecibosCot = false;
+  String _filtroEstadoComprobantes = 'TODOS'; // TODOS | PENDIENTE | ACEPTADO | ERROR
+
+  List<Map<String, dynamic>> _cotizacionesFacturables = [];
+  List<_GrupoGuiaFacturable> _gruposGuias = [];
+  List<Map<String, dynamic>> _comprobantesEmitidos = [];
+
   // Métricas
-  double _totalPendiente = 0.0;
-  double _totalFacturadoMes = 0.0;
-  int _cantidadPendientes = 0;
+  double _montoPorFacturar = 0.0;
+  double _montoBorradoresPendientes = 0.0;
+  double _montoAceptadoSunat = 0.0;
+  int _cantSinFacturar = 0;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
-    _cargarOrdenesYMetricas();
+    _cargarTodo();
   }
 
   @override
   void dispose() {
     _tabController.dispose();
+    _searchCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _cargarOrdenesYMetricas() async {
+  Future<void> _cargarTodo() async {
     setState(() => _isLoading = true);
     try {
-      final cotizacionesData = await _supabase
-          .from('cotizaciones')
-          .select()
-          .order('created_at', ascending: false)
-          .limit(100);
+      final results = await Future.wait([
+        _supabase
+            .from('cotizaciones')
+            .select('*, cotizacion_items(*)')
+            .order('created_at', ascending: false)
+            .limit(200),
+        _supabase
+            .from('facturacion_sunat')
+            .select()
+            .order('created_at', ascending: false),
+        _supabase
+            .from('guias_remision')
+            .select()
+            .order('created_at', ascending: false),
+        _supabase
+            .from('ventas_programacion')
+            .select()
+            .order('created_at', ascending: false)
+            .limit(200),
+      ]);
 
-      final facturasData = await _supabase
-          .from('facturacion_sunat')
-          .select()
-          .order('created_at', ascending: false);
-      
-      final Map<String, dynamic> facturasPorCotizacion = {};
-      for (var f in facturasData) {
-        if (f['cotizacion_id'] != null) {
-          facturasPorCotizacion[f['cotizacion_id'].toString()] = f;
+      final cotizacionesRaw = List<Map<String, dynamic>>.from(results[0] as List);
+      final facturasRaw = List<Map<String, dynamic>>.from(results[1] as List);
+      final guiasRaw = List<Map<String, dynamic>>.from(results[2] as List);
+      final ventasRaw = List<Map<String, dynamic>>.from(results[3] as List);
+
+      // Cargar carguíos asociados a las ventas con comprobante
+      final ventasFacturables = ventasRaw.where((v) {
+        final t = (v['tipo_documento'] ?? '').toString().toUpperCase();
+        return t == 'FACTURA' || t == 'BOLETA' || t.contains('GUIA');
+      }).toList();
+
+      List<Map<String, dynamic>> carguiosRaw = [];
+      if (ventasFacturables.isNotEmpty) {
+        try {
+          final idsV = ventasFacturables.map((v) => v['id'].toString()).toList();
+          final cRes = await _supabase
+              .from('carguios_mixers')
+              .select()
+              .inFilter('id_venta', idsV);
+          carguiosRaw = List<Map<String, dynamic>>.from(cRes as List);
+        } catch (e) {
+          debugPrint('Error cargando carguíos en facturación: $e');
         }
       }
 
-      double pendiente = 0.0;
-      double facturado = 0.0;
-      int cantPend = 0;
-      List<dynamic> listaPendientes = [];
-      List<dynamic> listaEmitidas = [];
-      List<dynamic> listaError = [];
+      // Índices rápidos
+      final Map<String, Map<String, dynamic>> cotPorId = {};
+      final Map<String, Map<String, dynamic>> cotPorNumero = {};
+      for (final c in cotizacionesRaw) {
+        cotPorId[c['id'].toString()] = c;
+        final nro = (c['numero_cotizacion'] ?? '').toString().trim();
+        if (nro.isNotEmpty) cotPorNumero[nro] = c;
+      }
 
-      for (var o in cotizacionesData) {
-        double total = (o['total'] ?? 0.0).toDouble();
-        final factura = facturasPorCotizacion[o['id'].toString()];
+      final Map<String, Map<String, dynamic>> ventaPorId = {
+        for (final v in ventasRaw) v['id'].toString(): v,
+      };
 
-        if (factura == null) {
-          pendiente += total;
-          cantPend++;
-          listaPendientes.add(o);
-        } else {
-          final estadoSunat = (factura['estado_sunat'] ?? '').toString().toUpperCase();
-          final map = Map<String, dynamic>.from(o);
-          map['factura_data'] = factura;
+      // Mapear facturas por cotizacion_id priorizando ACEPTADO
+      final Map<String, Map<String, dynamic>> facturaPorTarget = {};
+      for (final f in facturasRaw) {
+        final cid = (f['cotizacion_id'] ?? '').toString().trim();
+        if (cid.isEmpty) continue;
+        final prev = facturaPorTarget[cid];
+        if (prev == null ||
+            (prev['estado_sunat'] ?? '').toString().toUpperCase() != 'ACEPTADO') {
+          facturaPorTarget[cid] = f;
+        }
+      }
 
-          if (estadoSunat == 'ACEPTADO') {
-            facturado += total;
-            listaEmitidas.add(map);
-          } else if (estadoSunat == 'ERROR') {
-            listaError.add(map);
-          } else {
-            // PENDIENTE de envío
-            pendiente += total;
-            cantPend++;
-            listaPendientes.add(map);
+      // Mapear guías por carguío y por cotizacion_id
+      final Map<String, Map<String, dynamic>> guiaPorCarguio = {};
+      final Map<String, List<Map<String, dynamic>>> guiasPorCotTarget = {};
+      for (final g in guiasRaw) {
+        final cgId = (g['carguio_id'] ?? '').toString().trim();
+        if (cgId.isNotEmpty) guiaPorCarguio[cgId] = g;
+        final ctId = (g['cotizacion_id'] ?? '').toString().trim();
+        if (ctId.isNotEmpty) {
+          guiasPorCotTarget.putIfAbsent(ctId, () => []).add(g);
+        }
+      }
+
+      // Agrupar ventas y guías por Cotización (si orden_pedido == COT-...) o por Venta
+      final Map<String, List<Map<String, dynamic>>> ventasPorCotId = {};
+      for (final v in ventasRaw) {
+        final op = (v['orden_pedido'] ?? '').toString().trim();
+        if (op.isNotEmpty && cotPorNumero.containsKey(op)) {
+          final cid = cotPorNumero[op]!['id'].toString();
+          ventasPorCotId.putIfAbsent(cid, () => []).add(v);
+        }
+      }
+
+      // 1. Construir lista de Cotizaciones con sus facturas y guías vinculadas
+      final List<Map<String, dynamic>> listaCotizaciones = [];
+      double porFacturar = 0.0;
+      int cantSinFacturar = 0;
+
+      for (final c in cotizacionesRaw) {
+        final cid = c['id'].toString();
+        final ventasDeCot = ventasPorCotId[cid] ?? [];
+        final idsCandidatos = <String>[
+          cid,
+          ...ventasDeCot.map((v) => v['id'].toString()),
+        ];
+
+        // Reunir todas las guías asociadas a esta cotización o a sus despachos
+        final Map<String, Map<String, dynamic>> guiasDeCotMap = {};
+        for (final idCand in idsCandidatos) {
+          for (final g in (guiasPorCotTarget[idCand] ?? const [])) {
+            guiasDeCotMap[g['id'].toString()] = g;
           }
         }
+        for (final cg in carguiosRaw) {
+          final idV = cg['id_venta']?.toString() ?? '';
+          if (idsCandidatos.contains(idV)) {
+            final g = guiaPorCarguio[cg['id'].toString()];
+            if (g != null) guiasDeCotMap[g['id'].toString()] = g;
+          }
+        }
+
+        // Buscar factura asociada a la cotización o a cualquiera de sus ventas/guías
+        Map<String, dynamic>? facturaAsociada = facturaPorTarget[cid];
+        if (facturaAsociada == null) {
+          for (final idCand in [...idsCandidatos, ...guiasDeCotMap.keys]) {
+            if (facturaPorTarget.containsKey(idCand)) {
+              facturaAsociada = facturaPorTarget[idCand];
+              break;
+            }
+          }
+        }
+
+        final tipoComp = (c['tipo_comprobante'] ?? 'Factura').toString().trim().toUpperCase();
+        final esRecibo = tipoComp == 'RECIBO';
+        if (esRecibo && !_incluirRecibosCot && facturaAsociada == null) {
+          continue;
+        }
+
+        final items = c['cotizacion_items'] as List? ?? [];
+        final totalCalc = SunatService.calcularTotalCotizacion(c, items);
+        final volTotal = items
+            .where((i) => (i['tipo'] ?? 'concreto').toString().toLowerCase().contains('concreto'))
+            .fold<double>(0.0, (s, i) => s + (double.tryParse(i['cantidad']?.toString() ?? '0') ?? 0));
+
+        if (facturaAsociada == null) {
+          porFacturar += totalCalc;
+          cantSinFacturar++;
+        }
+
+        final enriched = Map<String, dynamic>.from(c);
+        enriched['_total_calc'] = totalCalc;
+        enriched['_volumen_calc'] = volTotal;
+        enriched['_factura'] = facturaAsociada;
+        enriched['_guias'] = guiasDeCotMap.values.toList();
+        enriched['_candidate_ids'] = [...idsCandidatos, ...guiasDeCotMap.keys];
+        listaCotizaciones.add(enriched);
       }
 
-      setState(() {
-        _pendientes = listaPendientes;
-        _emitidas = listaEmitidas;
-        _conError = listaError;
-        _totalPendiente = pendiente;
-        _totalFacturadoMes = facturado;
-        _cantidadPendientes = cantPend;
-      });
+      // 2. Construir grupos facturables "Desde Guías de Remisión"
+      final Map<String, List<Map<String, dynamic>>> carguiosPorGrupo = {};
+      final Map<String, List<Map<String, dynamic>>> guiasPorGrupo = {};
+      final Map<String, Map<String, dynamic>> cotPorGrupo = {};
+      final Map<String, Map<String, dynamic>> ventaPrincipalPorGrupo = {};
+      final Map<String, Set<String>> candidatosPorGrupo = {};
+
+      for (final cg in carguiosRaw) {
+        final idV = cg['id_venta']?.toString() ?? '';
+        final venta = ventaPorId[idV];
+        if (venta == null) continue;
+
+        final op = (venta['orden_pedido'] ?? '').toString().trim();
+        final cot = (op.isNotEmpty && cotPorNumero.containsKey(op)) ? cotPorNumero[op] : null;
+        final groupKey = cot != null ? cot['id'].toString() : idV;
+
+        if (cot != null) cotPorGrupo[groupKey] = cot;
+        ventaPrincipalPorGrupo.putIfAbsent(groupKey, () => venta);
+        carguiosPorGrupo.putIfAbsent(groupKey, () => []).add(cg);
+        candidatosPorGrupo.putIfAbsent(groupKey, () => {}).addAll([
+          groupKey,
+          idV,
+          if (cot != null) cot['id'].toString(),
+        ]);
+
+        final g = guiaPorCarguio[cg['id'].toString()];
+        if (g != null) {
+          guiasPorGrupo.putIfAbsent(groupKey, () => []).add(g);
+          candidatosPorGrupo[groupKey]!.add(g['id'].toString());
+        }
+      }
+
+      // Incluir también registros en guias_remision cuyos carguíos no entraron arriba
+      for (final g in guiasRaw) {
+        final ctId = (g['cotizacion_id'] ?? '').toString().trim();
+        final cot = cotPorId[ctId];
+        final venta = ventaPorId[ctId];
+        String groupKey = ctId.isNotEmpty ? ctId : g['id'].toString();
+        if (venta != null) {
+          final op = (venta['orden_pedido'] ?? '').toString().trim();
+          if (op.isNotEmpty && cotPorNumero.containsKey(op)) {
+            groupKey = cotPorNumero[op]!['id'].toString();
+            cotPorGrupo[groupKey] = cotPorNumero[op]!;
+          }
+          ventaPrincipalPorGrupo.putIfAbsent(groupKey, () => venta);
+        } else if (cot != null) {
+          cotPorGrupo[groupKey] = cot;
+        }
+
+        final listaG = guiasPorGrupo.putIfAbsent(groupKey, () => []);
+        if (!listaG.any((x) => x['id'].toString() == g['id'].toString())) {
+          listaG.add(g);
+        }
+        candidatosPorGrupo.putIfAbsent(groupKey, () => {}).addAll([
+          groupKey,
+          g['id'].toString(),
+          if (ctId.isNotEmpty) ctId,
+        ]);
+      }
+
+      final List<_GrupoGuiaFacturable> gruposGuias = [];
+      final allGroupKeys = {...carguiosPorGrupo.keys, ...guiasPorGrupo.keys};
+      for (final gk in allGroupKeys) {
+        final cgs = carguiosPorGrupo[gk] ?? [];
+        final gs = guiasPorGrupo[gk] ?? [];
+        if (cgs.isEmpty && gs.isEmpty) continue;
+
+        final volDesp = cgs.fold<double>(
+          0.0,
+          (s, c) => s + (double.tryParse((c['volumen_carguio'] ?? c['volumen'] ?? '0').toString()) ?? 0.0),
+        );
+        final cands = candidatosPorGrupo[gk]?.toList() ?? [gk];
+        Map<String, dynamic>? factGrupo;
+        for (final idC in cands) {
+          if (facturaPorTarget.containsKey(idC)) {
+            factGrupo = facturaPorTarget[idC];
+            break;
+          }
+        }
+
+        gruposGuias.add(_GrupoGuiaFacturable(
+          keyId: gk,
+          cotizacion: cotPorGrupo[gk],
+          venta: ventaPrincipalPorGrupo[gk],
+          guias: gs,
+          cantidadViajes: cgs.isNotEmpty ? cgs.length : gs.length,
+          volumenDespachado: volDesp,
+          candidateIds: cands,
+          factura: factGrupo,
+        ));
+      }
+
+      // 3. Construir lista enriquecida de todos los comprobantes registrados en facturacion_sunat
+      double montoBorradores = 0.0;
+      double montoAceptado = 0.0;
+      final List<Map<String, dynamic>> listaEmitidos = [];
+
+      for (final f in facturasRaw) {
+        final estado = (f['estado_sunat'] ?? 'PENDIENTE').toString().toUpperCase();
+        final monto = ((f['monto_total'] ?? 0) as num).toDouble();
+        if (estado == 'ACEPTADO') {
+          montoAceptado += monto;
+        } else {
+          montoBorradores += monto;
+        }
+
+        final target = (f['cotizacion_id'] ?? '').toString().trim();
+        Map<String, dynamic>? cot = cotPorId[target];
+        final venta = ventaPorId[target];
+        if (cot == null && venta != null) {
+          final op = (venta['orden_pedido'] ?? '').toString().trim();
+          if (op.isNotEmpty) cot = cotPorNumero[op];
+        }
+
+        final item = Map<String, dynamic>.from(f);
+        item['_cotizacion'] = cot;
+        item['_venta'] = venta;
+        item['_guias'] = guiasPorGrupo[cot?['id']?.toString() ?? target] ??
+            guiasPorCotTarget[target] ??
+            <Map<String, dynamic>>[];
+        listaEmitidos.add(item);
+      }
+
+      if (mounted) {
+        setState(() {
+          _cotizacionesFacturables = listaCotizaciones;
+          _gruposGuias = gruposGuias;
+          _comprobantesEmitidos = listaEmitidos;
+          _montoPorFacturar = porFacturar;
+          _montoBorradoresPendientes = montoBorradores;
+          _montoAceptadoSunat = montoAceptado;
+          _cantSinFacturar = cantSinFacturar;
+        });
+      }
     } catch (e) {
-      debugPrint("Error cargando facturación: $e");
+      debugPrint('Error cargando facturación unificada: $e');
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // PASO 1: GENERAR REGISTRO LOCAL Y DESCARGAR PDF PARA EL CLIENTE
-  // ──────────────────────────────────────────────────────────────────────────
-  Future<void> _prepararYDescargarPdf(Map<String, dynamic> orden) async {
-    final cotizacionId = orden['id'].toString();
-    var facturaData = orden['factura_data'];
-
-    // Si aún no está registrada localmente, obtener el próximo correlativo de APISUNAT y crearla
-    if (facturaData == null) {
-      final docCliente = (orden['cliente_documento'] ?? '').toString().trim();
-      final tipoDoc = (docCliente.length == 11) ? '01' : '03'; // Factura o Boleta
-      final serie = (tipoDoc == '01') ? 'F001' : 'B001';
-
-      final correlativo = await _sunatService.obtenerSiguienteCorrelativo(tipoDoc: tipoDoc, serie: serie);
-      final nuevaFactura = await _sunatService.registrarFacturaLocal(
-        cotizacionId: cotizacionId,
-        tipoDoc: tipoDoc,
-        serie: serie,
-        correlativo: correlativo,
-        montoTotal: (orden['total'] ?? 0.0).toDouble(),
-      );
-
-      if (nuevaFactura != null) {
-        facturaData = nuevaFactura;
-      }
-    }
-
-    // Generar PDF preliminar para enviar al cliente
-    await _generarPdfLocal(orden, facturaData);
-    _cargarOrdenesYMetricas();
-  }
-
-  Future<void> _generarPdfLocal(Map<String, dynamic> orden, Map<String, dynamic>? facturaData) async {
-    final correlativo = (facturaData != null && facturaData['correlativo'] != null)
-        ? facturaData['correlativo'].toString().padLeft(8, '0')
-        : '00000000';
-    final serie = facturaData?['serie'] ?? 'F001';
-    final tipoDoc = facturaData?['tipo_comprobante'] ?? '01';
-
-    final total = (orden['total'] ?? 0.0).toDouble();
-    final subtotal = total / 1.18;
-    final igv = total - subtotal;
-    final volumen = (orden['volumen'] ?? 0.0).toDouble();
-    final unitario = volumen > 0 ? (subtotal / volumen) : 0.0;
-
-    final dataPDF = {
-      'tipo_doc': tipoDoc,
-      'serie_correlativo': '$serie - $correlativo',
-      'fecha_emision': DateTime.now().toIso8601String().split('T').first,
-      'cliente_nombre': orden['cliente_nombre'] ?? 'CLIENTE GENERAL',
-      'cliente_documento': orden['cliente_documento'] ?? orden['documento'] ?? '',
-      'cliente_direccion': orden['cliente_direccion'] ?? orden['direccion'] ?? 'AREQUIPA',
-      'descripcion': 'CONCRETO PREMEZCLADO\\nRESISTENCIA ${orden['resistencia'] ?? '210'} KG/CM2',
-      'volumen': volumen.toStringAsFixed(2),
-      'unitario': unitario.toStringAsFixed(2),
-      'total_item': subtotal.toStringAsFixed(2),
-      'subtotal': subtotal,
-      'igv': igv,
-      'total': total,
-    };
-
-    try {
-      final pdfBytes = await SunatPdfGenerator.generarFactura(dataPDF);
-      await Printing.sharePdf(bytes: pdfBytes, filename: '${serie}_$correlativo.pdf');
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error generando PDF: $e')));
-      }
-    }
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // PASO 2: ENVIAR A SUNAT (AL FINAL DEL DÍA O POR BOTÓN INDIVIDUAL)
-  // ──────────────────────────────────────────────────────────────────────────
-  Future<void> _enviarASunat(Map<String, dynamic> orden) async {
-    final cotizacionId = orden['id'].toString();
-    var facturaData = orden['factura_data'];
-
-    // Asegurar que exista el registro en la tabla facturacion_sunat antes de enviar
-    if (facturaData == null) {
-      final docCliente = (orden['cliente_documento'] ?? '').toString().trim();
-      final tipoDoc = (docCliente.length == 11) ? '01' : '03';
-      final serie = (tipoDoc == '01') ? 'F001' : 'B001';
-
-      final correlativo = await _sunatService.obtenerSiguienteCorrelativo(tipoDoc: tipoDoc, serie: serie);
-      facturaData = await _sunatService.registrarFacturaLocal(
-        cotizacionId: cotizacionId,
-        tipoDoc: tipoDoc,
-        serie: serie,
-        correlativo: correlativo,
-        montoTotal: (orden['total'] ?? 0.0).toDouble(),
-      );
-    }
-
-    if (facturaData == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo inicializar la factura'), backgroundColor: Colors.red),
-      );
-      return;
-    }
-
-    final facturaId = facturaData['id'].toString();
-
-    // Diálogo de confirmación de envío
-    final confirmar = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Row(
-          children: const [
-            Icon(Icons.cloud_upload_rounded, color: AppColors.primary, size: 28),
-            SizedBox(width: 12),
-            Text('Enviar a SUNAT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
-          ],
-        ),
-        content: Text(
-          '¿Estás seguro de enviar la ${facturaData['serie']}-${facturaData['correlativo']} a SUNAT en PRODUCCIÓN?\\n\\n'
-          'Esta acción generará valor tributario oficial.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary),
-            child: const Text('Sí, Enviar a SUNAT'),
-          ),
-        ],
-      ),
+  Future<void> _abrirModalDesdeCotizacion(Map<String, dynamic> cot) async {
+    final guias = List<Map<String, dynamic>>.from(cot['_guias'] as List? ?? []);
+    final cands = List<String>.from(cot['_candidate_ids'] as List? ?? []);
+    final changed = await EmitirComprobanteModal.show(
+      context,
+      cotizacion: cot,
+      guiasIniciales: guias,
+      idsAlternativosVinculo: cands,
+      origen: 'COTIZACION',
     );
-
-    if (confirmar != true) return;
-
-    // Mostrar diálogo de carga no cancelable
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => Center(
-        child: Container(
-          padding: const EdgeInsets.all(24),
-          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16)),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: const [
-              CircularProgressIndicator(color: AppColors.primary),
-              SizedBox(height: 16),
-              Text('Firmando y enviando a SUNAT...', style: TextStyle(fontWeight: FontWeight.bold)),
-              SizedBox(height: 4),
-              Text('Validando con APISUNAT', style: TextStyle(color: Colors.grey, fontSize: 12)),
-            ],
-          ),
-        ),
-      ),
-    );
-
-    final res = await _sunatService.enviarFacturaASunat(facturaId);
-
-    if (mounted) Navigator.pop(context); // Cerrar diálogo de carga
-
-    if (res['exito'] == true) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const Icon(Icons.check_circle_rounded, color: Colors.white),
-                const SizedBox(width: 10),
-                Expanded(child: Text(res['mensaje'] ?? 'Comprobante Aceptado por SUNAT')),
-              ],
-            ),
-            backgroundColor: AppColors.success,
-            duration: const Duration(seconds: 4),
-          ),
-        );
-      }
-      _cargarOrdenesYMetricas();
-    } else {
-      // Mostrar ventana de error detallada
-      if (mounted) {
-        showDialog(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            title: Row(
-              children: const [
-                Icon(Icons.error_outline_rounded, color: AppColors.error, size: 28),
-                SizedBox(width: 12),
-                Text('Rechazado por SUNAT', style: TextStyle(fontWeight: FontWeight.bold, color: AppColors.error)),
-              ],
-            ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('SUNAT no pudo validar el comprobante debido al siguiente motivo:', style: TextStyle(fontSize: 13)),
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: AppColors.error.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: AppColors.error.withValues(alpha: 0.3)),
-                  ),
-                  child: Text(
-                    res['mensaje'] ?? 'Error desconocido',
-                    style: const TextStyle(color: AppColors.error, fontWeight: FontWeight.w600, fontSize: 13),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                const Text('Puedes corregir los datos de la cotización o cliente y volver a presionar "Enviar a SUNAT".', style: TextStyle(fontSize: 12, color: Colors.grey)),
-              ],
-            ),
-            actions: [
-              ElevatedButton(
-                onPressed: () => Navigator.pop(ctx),
-                style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary),
-                child: const Text('Entendido / Corregir'),
-              ),
-            ],
-          ),
-        );
-      }
-      _cargarOrdenesYMetricas();
-    }
+    if (changed == true) _cargarTodo();
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // ABRIR PDF OFICIAL GENERADO POR APISUNAT
-  // ──────────────────────────────────────────────────────────────────────────
-  Future<void> _abrirPdfOficial(Map<String, dynamic> orden) async {
-    final facturaData = orden['factura_data'] ?? {};
-    final pdfUrl = facturaData['pdf_url'];
+  Future<void> _abrirModalDesdeGuia(_GrupoGuiaFacturable grupo) async {
+    final changed = await EmitirComprobanteModal.show(
+      context,
+      cotizacion: grupo.cotizacion,
+      ventaFallback: grupo.venta,
+      guiasIniciales: grupo.guias,
+      volumenDespachadoGuias: grupo.volumenDespachado > 0 ? grupo.volumenDespachado : null,
+      idsAlternativosVinculo: grupo.candidateIds,
+      origen: 'GUIA',
+    );
+    if (changed == true) _cargarTodo();
+  }
 
-    if (pdfUrl != null && pdfUrl.toString().isNotEmpty) {
-      final uri = Uri.parse(pdfUrl.toString());
+  Future<void> _descargarPdfComprobante(Map<String, dynamic> f) async {
+    final estado = (f['estado_sunat'] ?? '').toString().toUpperCase();
+    final pdfUrl = f['pdf_url']?.toString() ?? '';
+    if (estado == 'ACEPTADO' && pdfUrl.isNotEmpty) {
+      final uri = Uri.parse(pdfUrl);
       if (await canLaunchUrl(uri)) {
         await launchUrl(uri, mode: LaunchMode.externalApplication);
         return;
       }
     }
-    // Si no está disponible la URL de APISUNAT, generar PDF local como respaldo
-    _generarPdfLocal(orden, facturaData);
-  }
 
-  Widget _buildMetricCard(String title, String value, IconData icon, Color color) {
-    return Container(
-      width: 250,
-      margin: const EdgeInsets.only(right: 16),
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withValues(alpha: 0.2)),
-        boxShadow: [BoxShadow(color: color.withValues(alpha: 0.05), blurRadius: 10, offset: const Offset(0, 5))],
-      ),
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(color: color.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(12)),
-            child: Icon(icon, color: color, size: 28),
-          ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: const TextStyle(color: AppColors.grey, fontSize: 13, fontWeight: FontWeight.bold), maxLines: 1, overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 4),
-                Text(value, style: const TextStyle(color: AppColors.primaryDark, fontSize: 20, fontWeight: FontWeight.w900), maxLines: 1, overflow: TextOverflow.ellipsis),
-              ],
-            ),
-          )
-        ],
-      ),
-    ).animate().fade().slideY(begin: 0.1);
+    try {
+      final cot = f['_cotizacion'] as Map<String, dynamic>?;
+      final venta = f['_venta'] as Map<String, dynamic>?;
+      final guias = List<Map<String, dynamic>>.from(f['_guias'] as List? ?? []);
+      final dataPdf = _sunatService.construirDatosPdfFactura(
+        facturaData: f,
+        cotizacion: cot,
+        cotizacionItems: cot?['cotizacion_items'] as List?,
+        ventaFallback: venta,
+        guiasAsociadas: guias,
+      );
+      final bytes = await SunatPdfGenerator.generarFactura(dataPdf);
+      await Printing.sharePdf(
+        bytes: bytes,
+        filename: '${f['serie']}_${f['correlativo'].toString().padLeft(8, '0')}.pdf',
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error generando PDF: $e'), backgroundColor: AppColors.error),
+        );
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final isMobile = MediaQuery.of(context).size.width < 720;
+
     return Scaffold(
       backgroundColor: AppColors.background,
       body: Column(
         children: [
-          // HEADER Y MÉTRICAS
+          _buildHeader(isMobile),
+          _buildSearchBar(isMobile),
+          Expanded(
+            child: _isLoading
+                ? const Center(child: CircularProgressIndicator(color: AppColors.primary))
+                : TabBarView(
+                    controller: _tabController,
+                    children: [
+                      _buildTabCotizaciones(isMobile),
+                      _buildTabGuias(isMobile),
+                      _buildTabComprobantes(isMobile),
+                    ],
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeader(bool isMobile) {
+    return Container(
+      padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, isMobile ? 14 : 20, isMobile ? 16 : 24, 0),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(bottom: BorderSide(color: AppColors.greyBorder)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: EdgeInsets.all(isMobile ? 10 : 12),
+                decoration: BoxDecoration(
+                  color: AppColors.blueLight,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.accent.withValues(alpha: 0.25)),
+                ),
+                child: Icon(Icons.receipt_long_rounded, color: AppColors.primary, size: isMobile ? 22 : 28),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Facturación Electrónica SUNAT',
+                      style: TextStyle(
+                        color: AppColors.primaryDark,
+                        fontSize: isMobile ? 17 : 21,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                    Text(
+                      'Emisión desde Cotizaciones y desde Guías de Remisión · APISUNAT',
+                      style: TextStyle(
+                        color: AppColors.grey,
+                        fontSize: isMobile ? 11.5 : 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Actualizar',
+                onPressed: _cargarTodo,
+                icon: const Icon(Icons.refresh_rounded, color: AppColors.primary),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _metricCard(
+                  'Por Facturar ($_cantSinFacturar)',
+                  'S/ ${_fmt.format(_montoPorFacturar)}',
+                  Icons.request_quote_outlined,
+                  AppColors.primary,
+                  isMobile,
+                ),
+                _metricCard(
+                  'Borradores / Pend. SUNAT',
+                  'S/ ${_fmt.format(_montoBorradoresPendientes)}',
+                  Icons.hourglass_top_rounded,
+                  AppColors.warning,
+                  isMobile,
+                ),
+                _metricCard(
+                  'Aceptado SUNAT',
+                  'S/ ${_fmt.format(_montoAceptadoSunat)}',
+                  Icons.verified_rounded,
+                  AppColors.success,
+                  isMobile,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          TabBar(
+            controller: _tabController,
+            isScrollable: isMobile,
+            tabAlignment: isMobile ? TabAlignment.start : null,
+            labelColor: AppColors.primary,
+            unselectedLabelColor: AppColors.grey,
+            indicatorColor: AppColors.primary,
+            indicatorWeight: 3,
+            labelStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+            tabs: [
+              Tab(text: 'Desde Cotizaciones (${_cotizacionesFacturables.length})'),
+              Tab(text: 'Desde Guías Remisión (${_gruposGuias.length})'),
+              Tab(text: 'Comprobantes SUNAT (${_comprobantesEmitidos.length})'),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _metricCard(String title, String value, IconData icon, Color color, bool isMobile) {
+    return Container(
+      width: isMobile ? 195 : 240,
+      margin: const EdgeInsets.only(right: 12),
+      padding: EdgeInsets.all(isMobile ? 12 : 16),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withValues(alpha: 0.22)),
+      ),
+      child: Row(
+        children: [
           Container(
-            padding: const EdgeInsets.all(24),
-            decoration: const BoxDecoration(
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(icon, color: color, size: isMobile ? 20 : 24),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(color: AppColors.grey, fontSize: 11, fontWeight: FontWeight.w700),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  style: TextStyle(
+                    color: AppColors.primaryDark,
+                    fontSize: isMobile ? 15 : 17.5,
+                    fontWeight: FontWeight.w900,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSearchBar(bool isMobile) {
+    return Container(
+      color: Colors.white,
+      padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, 10, isMobile ? 16 : 24, 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Container(
+              height: 40,
+              decoration: BoxDecoration(
+                color: AppColors.greyLight,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.greyBorder),
+              ),
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() => _searchQuery = v.trim().toLowerCase()),
+                style: const TextStyle(fontSize: 13),
+                decoration: InputDecoration(
+                  hintText: 'Buscar por cliente, RUC/DNI, COT-2026-..., F001-..., T001-...',
+                  hintStyle: const TextStyle(fontSize: 12.5, color: AppColors.grey),
+                  prefixIcon: const Icon(Icons.search_rounded, size: 19, color: AppColors.grey),
+                  border: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                  suffixIcon: _searchQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 17, color: AppColors.grey),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _searchQuery = '');
+                          },
+                        )
+                      : null,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // TAB 1: DESDE COTIZACIONES
+  // ──────────────────────────────────────────────────────────────────────────
+  Widget _buildTabCotizaciones(bool isMobile) {
+    final filtradas = _cotizacionesFacturables.where((c) {
+      if (_searchQuery.isEmpty) return true;
+      final nro = (c['numero_cotizacion'] ?? '').toString().toLowerCase();
+      final cli = (c['cliente_nombre'] ?? '').toString().toLowerCase();
+      final doc = (c['cliente_documento'] ?? '').toString().toLowerCase();
+      final fact = SunatService.formatearComprobante(c['_factura'] as Map<String, dynamic>?).toLowerCase();
+      return nro.contains(_searchQuery) ||
+          cli.contains(_searchQuery) ||
+          doc.contains(_searchQuery) ||
+          fact.contains(_searchQuery);
+    }).toList();
+
+    return Column(
+      children: [
+        Padding(
+          padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, 10, isMobile ? 16 : 24, 4),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Selecciona una cotización para emitir su Factura o Boleta (anticipada o directa).',
+                  style: TextStyle(fontSize: 12, color: AppColors.grey, fontWeight: FontWeight.w600),
+                ),
+              ),
+              FilterChip(
+                label: const Text('Incluir Recibos', style: TextStyle(fontSize: 11)),
+                selected: _incluirRecibosCot,
+                onSelected: (v) {
+                  setState(() => _incluirRecibosCot = v);
+                  _cargarTodo();
+                },
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: filtradas.isEmpty
+              ? _emptyState(
+                  'Sin cotizaciones para mostrar',
+                  'No se encontraron cotizaciones con el filtro actual.',
+                  Icons.request_quote_outlined,
+                )
+              : RefreshIndicator(
+                  onRefresh: _cargarTodo,
+                  child: ListView.builder(
+                    padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, 8, isMobile ? 16 : 24, 24),
+                    itemCount: filtradas.length,
+                    itemBuilder: (_, idx) => _buildCotizacionCard(filtradas[idx], isMobile, idx),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCotizacionCard(Map<String, dynamic> cot, bool isMobile, int idx) {
+    final nroCot = (cot['numero_cotizacion'] ?? 'COT-S/N').toString();
+    final cliente = (cot['cliente_nombre'] ?? 'Sin cliente').toString();
+    final doc = (cot['cliente_documento'] ?? '').toString();
+    final tipoComp = (cot['tipo_comprobante'] ?? 'Factura').toString();
+    final total = (cot['_total_calc'] as double?) ?? 0.0;
+    final vol = (cot['_volumen_calc'] as double?) ?? 0.0;
+    final factura = cot['_factura'] as Map<String, dynamic>?;
+    final guias = List<Map<String, dynamic>>.from(cot['_guias'] as List? ?? []);
+    final items = cot['cotizacion_items'] as List? ?? [];
+
+    final resumenItems = items
+        .map((i) => (i['descripcion'] ?? '').toString().trim())
+        .where((s) => s.isNotEmpty)
+        .take(2)
+        .join(' · ');
+
+    final estadoFactura = (factura?['estado_sunat'] ?? '').toString().toUpperCase();
+    final compStr = SunatService.formatearComprobante(factura);
+    final guiasStr = guias.map((g) => SunatService.formatearGuia(g)).where((s) => s.isNotEmpty).join(', ');
+
+    Color badgeColor = AppColors.grey;
+    String badgeText = 'SIN FACTURAR';
+    if (factura != null) {
+      if (estadoFactura == 'ACEPTADO') {
+        badgeColor = AppColors.success;
+        badgeText = '$compStr · ACEPTADO SUNAT';
+      } else if (estadoFactura == 'ERROR') {
+        badgeColor = AppColors.error;
+        badgeText = '$compStr · ERROR SUNAT';
+      } else {
+        badgeColor = AppColors.warning;
+        badgeText = '$compStr · BORRADOR';
+      }
+    }
+
+    final actionBtn = ElevatedButton.icon(
+      onPressed: () => _abrirModalDesdeCotizacion(cot),
+      icon: Icon(
+        factura == null
+            ? Icons.receipt_long_rounded
+            : (estadoFactura == 'ACEPTADO' ? Icons.picture_as_pdf_rounded : Icons.send_rounded),
+        size: 16,
+      ),
+      label: Text(
+        factura == null
+            ? 'Facturar Cotización'
+            : (estadoFactura == 'ACEPTADO' ? 'Ver $compStr' : 'Gestionar $compStr'),
+        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+      ),
+      style: ElevatedButton.styleFrom(
+        backgroundColor: factura == null
+            ? AppColors.primary
+            : (estadoFactura == 'ACEPTADO' ? AppColors.success : AppColors.primaryDark),
+        foregroundColor: Colors.white,
+        elevation: 0,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+    );
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: estadoFactura == 'ACEPTADO'
+              ? AppColors.success.withValues(alpha: 0.35)
+              : AppColors.greyBorder,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: AppColors.blueLight,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  nroCot,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w900,
+                    fontSize: 12,
+                    color: AppColors.primary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _badge(badgeText, badgeColor),
+              const Spacer(),
+              Text(
+                'S/ ${_fmt.format(total)}',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w900,
+                  fontSize: 17,
+                  color: AppColors.primaryDark,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            cliente,
+            style: const TextStyle(
+              fontWeight: FontWeight.w800,
+              fontSize: 14.5,
+              color: AppColors.primaryDark,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              if (doc.isNotEmpty) _badge('Doc: $doc', AppColors.greyDark),
+              _badge(tipoComp.toUpperCase(), AppColors.accent),
+              if (vol > 0) _badge('${vol.toStringAsFixed(vol % 1 == 0 ? 0 : 1)} m³', AppColors.primaryDark),
+              if (guiasStr.isNotEmpty)
+                _badge('GRE: $guiasStr', const Color(0xFF0284C7))
+              else
+                _badge('Sin guía aún (Directa)', Colors.blueGrey),
+            ],
+          ),
+          if (resumenItems.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              resumenItems,
+              style: const TextStyle(fontSize: 12, color: AppColors.grey),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+          const SizedBox(height: 12),
+          Align(
+            alignment: isMobile ? Alignment.centerRight : Alignment.centerRight,
+            child: SizedBox(
+              width: isMobile ? double.infinity : null,
+              child: actionBtn,
+            ),
+          ),
+        ],
+      ),
+    ).animate().fade(delay: Duration(milliseconds: 25 * (idx.clamp(0, 10))));
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // TAB 2: DESDE GUÍAS DE REMISIÓN
+  // ──────────────────────────────────────────────────────────────────────────
+  Widget _buildTabGuias(bool isMobile) {
+    final filtrados = _gruposGuias.where((g) {
+      if (_searchQuery.isEmpty) return true;
+      final cli = g.clienteNombre.toLowerCase();
+      final doc = g.clienteDoc.toLowerCase();
+      final ref = g.referenciaOrden.toLowerCase();
+      final gs = g.guiasResumen.toLowerCase();
+      final fact = SunatService.formatearComprobante(g.factura).toLowerCase();
+      return cli.contains(_searchQuery) ||
+          doc.contains(_searchQuery) ||
+          ref.contains(_searchQuery) ||
+          gs.contains(_searchQuery) ||
+          fact.contains(_searchQuery);
+    }).toList();
+
+    if (filtrados.isEmpty) {
+      return _emptyState(
+        'Sin despachos / guías facturables',
+        'Cuando se registren viajes o Guías de Remisión Electrónicas (T001) aparecerán aquí agrupadas por orden/cotización.',
+        Icons.local_shipping_outlined,
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _cargarTodo,
+      child: ListView.builder(
+        padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, 14, isMobile ? 16 : 24, 24),
+        itemCount: filtrados.length,
+        itemBuilder: (_, idx) {
+          final g = filtrados[idx];
+          final factura = g.factura;
+          final estadoF = (factura?['estado_sunat'] ?? '').toString().toUpperCase();
+          final compStr = SunatService.formatearComprobante(factura);
+
+          Color statusColor = AppColors.primary;
+          String statusLabel = 'LISTO PARA FACTURAR DESDE GUÍAS';
+          if (factura != null) {
+            if (estadoF == 'ACEPTADO') {
+              statusColor = AppColors.success;
+              statusLabel = 'YA FACTURADO ($compStr · SUNAT)';
+            } else if (estadoF == 'ERROR') {
+              statusColor = AppColors.error;
+              statusLabel = 'CON ERROR ($compStr)';
+            } else {
+              statusColor = AppColors.warning;
+              statusLabel = 'BORRADOR VINCULADO ($compStr)';
+            }
+          }
+
+          return Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
               color: Colors.white,
-              border: Border(bottom: BorderSide(color: AppColors.greyBorder)),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: factura != null
+                    ? statusColor.withValues(alpha: 0.35)
+                    : AppColors.greyBorder,
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -409,359 +975,349 @@ class _FacturacionSunatPageState extends State<FacturacionSunatPage> with Single
                 Row(
                   children: [
                     Container(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                       decoration: BoxDecoration(
-                        color: AppColors.blueLight,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: AppColors.accent.withValues(alpha: 0.2)),
+                        color: const Color(0xFFE0F2FE),
+                        borderRadius: BorderRadius.circular(8),
                       ),
-                      child: const Icon(Icons.receipt_long_rounded, color: AppColors.primary, size: 30),
-                    ),
-                    const SizedBox(width: 16),
-                    const Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Tesorería & Facturación', style: TextStyle(color: AppColors.grey, fontSize: 13, fontWeight: FontWeight.bold)),
-                        Text('Comprobantes SUNAT (APISUNAT)', style: TextStyle(color: AppColors.primaryDark, fontSize: 22, fontWeight: FontWeight.w900)),
-                      ],
-                    ),
-                    const Spacer(),
-                    // Badge de Producción
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: AppColors.success.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: AppColors.success.withValues(alpha: 0.3)),
-                      ),
-                      child: Row(
-                        children: const [
-                          Icon(Icons.check_circle_rounded, color: AppColors.success, size: 14),
-                          SizedBox(width: 6),
-                          Text('PRODUCCIÓN ACTIVA', style: TextStyle(color: AppColors.success, fontWeight: FontWeight.bold, fontSize: 11)),
-                        ],
+                      child: Text(
+                        g.guiasResumen.isNotEmpty
+                            ? g.guiasResumen
+                            : '${g.cantidadViajes} viaje(s) en despacho',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          fontSize: 11.5,
+                          color: Color(0xFF0284C7),
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: _badge(statusLabel, statusColor),
+                      ),
+                    ),
+                    if (g.montoEstimado > 0)
+                      Text(
+                        'S/ ${_fmt.format(g.montoEstimado)}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          fontSize: 16.5,
+                          color: AppColors.primaryDark,
+                        ),
+                      ),
                   ],
-                ).animate().fade().slideX(),
-                const SizedBox(height: 20),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _buildMetricCard('Pendientes de Envío', 'S/ ${_totalPendiente.toStringAsFixed(2)}', Icons.hourglass_empty_rounded, AppColors.warning),
-                      _buildMetricCard('Facturado Aceptado', 'S/ ${_totalFacturadoMes.toStringAsFixed(2)}', Icons.check_circle_outline_rounded, AppColors.success),
-                      _buildMetricCard('Órdenes por Facturar', '$_cantidadPendientes', Icons.receipt_rounded, AppColors.primary),
-                    ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  g.clienteNombre,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 14.5,
+                    color: AppColors.primaryDark,
                   ),
                 ),
-                const SizedBox(height: 16),
-                TabBar(
-                  controller: _tabController,
-                  labelColor: AppColors.primary,
-                  unselectedLabelColor: AppColors.grey,
-                  indicatorColor: AppColors.primary,
-                  indicatorWeight: 3,
-                  tabs: [
-                    Tab(text: 'Pendientes (${_pendientes.length})'),
-                    Tab(text: 'Aceptadas SUNAT (${_emitidas.length})'),
-                    Tab(text: 'Con Error (${_conError.length})'),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (g.clienteDoc.isNotEmpty) _badge('RUC/DNI: ${g.clienteDoc}', AppColors.greyDark),
+                    if (g.referenciaOrden.isNotEmpty) _badge('Ref: ${g.referenciaOrden}', AppColors.primary),
+                    if (g.volumenDespachado > 0)
+                      _badge('Despachado: ${g.volumenDespachado.toStringAsFixed(1)} m³', const Color(0xFF059669)),
+                    _badge('${g.cantidadViajes} guía(s)/viaje(s)', Colors.blueGrey),
                   ],
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: isMobile ? double.infinity : null,
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: ElevatedButton.icon(
+                      onPressed: () => _abrirModalDesdeGuia(g),
+                      icon: Icon(
+                        factura == null ? Icons.receipt_rounded : Icons.visibility_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        factura == null
+                            ? 'Facturar Guía(s)'
+                            : 'Ver Comprobante $compStr',
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: factura == null
+                            ? const Color(0xFF0284C7)
+                            : (estadoF == 'ACEPTADO' ? AppColors.success : AppColors.primaryDark),
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
-          ),
-          
-          Expanded(
-            child: _isLoading 
-                ? const Center(child: CircularProgressIndicator(color: AppColors.primary))
-                : TabBarView(
-                    controller: _tabController,
-                    children: [
-                      // TAB 1: PENDIENTES DE ENVÍO
-                      _pendientes.isEmpty 
-                          ? _buildEmptyState("Todo al día", "No hay comprobantes pendientes de emisión.", Icons.check_circle_outline, AppColors.success)
-                          : _buildListaPendientes(),
-
-                      // TAB 2: ACEPTADAS POR SUNAT
-                      _emitidas.isEmpty 
-                          ? _buildEmptyState("Sin comprobantes aceptados", "Aún no se han enviado comprobantes aprobados por SUNAT hoy.", Icons.receipt_long_outlined, AppColors.grey)
-                          : _buildListaEmitidas(),
-
-                      // TAB 3: CON ERROR O RECHAZADAS
-                      _conError.isEmpty 
-                          ? _buildEmptyState("Sin errores", "No hay comprobantes rechazados ni con errores.", Icons.thumb_up_alt_outlined, AppColors.success)
-                          : _buildListaErrores(),
-                    ],
-                  ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
 
-  Widget _buildEmptyState(String titulo, String subtitulo, IconData icon, Color color) {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, size: 56, color: color),
-          const SizedBox(height: 16),
-          Text(titulo, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: AppColors.primaryDark)),
-          const SizedBox(height: 6),
-          Text(subtitulo, style: const TextStyle(color: AppColors.grey, fontSize: 14)),
-        ],
-      ).animate().fade(),
-    );
-  }
+  // ──────────────────────────────────────────────────────────────────────────
+  // TAB 3: TODOS LOS COMPROBANTES EMITIDOS / BORRADORES SUNAT
+  // ──────────────────────────────────────────────────────────────────────────
+  Widget _buildTabComprobantes(bool isMobile) {
+    final filtrados = _comprobantesEmitidos.where((f) {
+      final est = (f['estado_sunat'] ?? 'PENDIENTE').toString().toUpperCase();
+      if (_filtroEstadoComprobantes != 'TODOS' && est != _filtroEstadoComprobantes) {
+        return false;
+      }
+      if (_searchQuery.isEmpty) return true;
+      final comp = SunatService.formatearComprobante(f).toLowerCase();
+      final cot = f['_cotizacion'] as Map<String, dynamic>?;
+      final venta = f['_venta'] as Map<String, dynamic>?;
+      final cli = (cot?['cliente_nombre'] ?? venta?['nombre_razon_social'] ?? '').toString().toLowerCase();
+      final doc = (cot?['cliente_documento'] ?? venta?['dni_ruc'] ?? '').toString().toLowerCase();
+      final nroCot = (cot?['numero_cotizacion'] ?? venta?['orden_pedido'] ?? '').toString().toLowerCase();
+      return comp.contains(_searchQuery) ||
+          cli.contains(_searchQuery) ||
+          doc.contains(_searchQuery) ||
+          nroCot.contains(_searchQuery);
+    }).toList();
 
-  Widget _buildListaPendientes() {
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-      itemCount: _pendientes.length,
-      itemBuilder: (context, index) {
-        final orden = _pendientes[index];
-        final nroOrden = orden['numero'] ?? orden['id'].toString().substring(0, 8);
-        final monto = (orden['total'] ?? 0.0).toDouble();
-        final facturaData = orden['factura_data'];
-        final tieneRegistroLocal = facturaData != null;
-
-        return Container(
-          margin: const EdgeInsets.only(bottom: 14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.greyBorder),
-            boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.02), blurRadius: 8, offset: const Offset(0, 4))],
+    return Column(
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, 10, isMobile ? 16 : 24, 6),
+          child: Row(
+            children: [
+              _estadoChip('TODOS', 'Todos (${_comprobantesEmitidos.length})'),
+              const SizedBox(width: 8),
+              _estadoChip('PENDIENTE', 'Borradores Pendientes'),
+              const SizedBox(width: 8),
+              _estadoChip('ACEPTADO', 'Aceptados SUNAT'),
+              const SizedBox(width: 8),
+              _estadoChip('ERROR', 'Con Error'),
+            ],
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(color: AppColors.warning.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(12)),
-                  child: const Icon(Icons.pending_actions_rounded, color: AppColors.warning, size: 26),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('ORDEN #$nroOrden', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: AppColors.primaryDark)),
-                          Text('S/ ${monto.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.primary)),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(orden['cliente_nombre'] ?? 'Sin cliente', style: const TextStyle(color: AppColors.greyDark, fontSize: 14, fontWeight: FontWeight.w500)),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          _badge(tieneRegistroLocal ? 'BORRADOR CREADO' : 'LISTO PARA EMITIR', AppColors.accent),
-                          const SizedBox(width: 8),
-                          _badge('Volumen: ${orden['volumen'] ?? 0} m³', AppColors.grey),
-                          if (facturaData != null) ...[
-                            const SizedBox(width: 8),
-                            _badge('${facturaData['serie']}-${facturaData['correlativo']}', AppColors.primaryDark),
+        ),
+        Expanded(
+          child: filtrados.isEmpty
+              ? _emptyState(
+                  'Sin comprobantes en este estado',
+                  'Emite una factura o boleta desde Cotizaciones o desde Guías de Remisión.',
+                  Icons.receipt_long_outlined,
+                )
+              : RefreshIndicator(
+                  onRefresh: _cargarTodo,
+                  child: ListView.builder(
+                    padding: EdgeInsets.fromLTRB(isMobile ? 16 : 24, 8, isMobile ? 16 : 24, 24),
+                    itemCount: filtrados.length,
+                    itemBuilder: (_, idx) {
+                      final f = filtrados[idx];
+                      final cot = f['_cotizacion'] as Map<String, dynamic>?;
+                      final venta = f['_venta'] as Map<String, dynamic>?;
+                      final guias = List<Map<String, dynamic>>.from(f['_guias'] as List? ?? []);
+                      final compStr = SunatService.formatearComprobante(f);
+                      final est = (f['estado_sunat'] ?? 'PENDIENTE').toString().toUpperCase();
+                      final monto = ((f['monto_total'] ?? 0) as num).toDouble();
+                      final cliente = (cot?['cliente_nombre'] ?? venta?['nombre_razon_social'] ?? 'Cliente').toString();
+                      final nroCot = (cot?['numero_cotizacion'] ?? venta?['orden_pedido'] ?? '').toString();
+                      final guiasStr = guias.map((g) => SunatService.formatearGuia(g)).where((s) => s.isNotEmpty).join(', ');
+                      final fecha = (f['created_at'] ?? '').toString().split('T').first;
+
+                      Color col = AppColors.warning;
+                      if (est == 'ACEPTADO') col = AppColors.success;
+                      if (est == 'ERROR') col = AppColors.error;
+
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: col.withValues(alpha: 0.35)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Text(
+                                  compStr,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 15.5,
+                                    color: AppColors.primaryDark,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                _badge(est, col),
+                                if (f['anticipada'] == true) ...[
+                                  const SizedBox(width: 6),
+                                  _badge('DESDE COTIZACIÓN', AppColors.primary),
+                                ],
+                                const Spacer(),
+                                Text(
+                                  'S/ ${_fmt.format(monto)}',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 17,
+                                    color: col == AppColors.error ? AppColors.error : AppColors.primaryDark,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              cliente,
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: AppColors.primaryDark),
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                if (fecha.isNotEmpty) _badge(fecha, AppColors.grey),
+                                if (nroCot.isNotEmpty) _badge('Cot/OP: $nroCot', AppColors.primary),
+                                if (guiasStr.isNotEmpty) _badge('GRE: $guiasStr', const Color(0xFF0284C7)),
+                              ],
+                            ),
+                            if (est == 'ERROR' && (f['mensaje_sunat'] ?? '').toString().isNotEmpty) ...[
+                              const SizedBox(height: 8),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(8),
+                                decoration: BoxDecoration(
+                                  color: AppColors.error.withValues(alpha: 0.07),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  f['mensaje_sunat'].toString(),
+                                  style: const TextStyle(color: AppColors.error, fontSize: 11.5, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 12),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                OutlinedButton.icon(
+                                  onPressed: () => _descargarPdfComprobante(f),
+                                  icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+                                  label: const Text('PDF', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: AppColors.primary,
+                                    side: const BorderSide(color: AppColors.primary),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                ElevatedButton.icon(
+                                  onPressed: () async {
+                                    final changed = await EmitirComprobanteModal.show(
+                                      context,
+                                      cotizacion: cot,
+                                      ventaFallback: venta,
+                                      guiasIniciales: guias,
+                                      idsAlternativosVinculo: [
+                                        if (f['cotizacion_id'] != null) f['cotizacion_id'].toString(),
+                                      ],
+                                      origen: f['anticipada'] == true ? 'COTIZACION' : 'GUIA',
+                                    );
+                                    if (changed == true) _cargarTodo();
+                                  },
+                                  icon: Icon(
+                                    est == 'ACEPTADO' ? Icons.verified_outlined : Icons.send_rounded,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    est == 'ACEPTADO'
+                                        ? 'Detalle SUNAT'
+                                        : (est == 'ERROR' ? 'Corregir / Reenviar' : 'Enviar a SUNAT'),
+                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+                                  ),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: est == 'ACEPTADO'
+                                        ? AppColors.success
+                                        : (est == 'ERROR' ? AppColors.error : AppColors.primary),
+                                    foregroundColor: Colors.white,
+                                    elevation: 0,
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ],
-                        ],
-                      )
-                    ],
+                        ),
+                      );
+                    },
                   ),
                 ),
-                const SizedBox(width: 16),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    // Botón 1: Descargar PDF para el cliente
-                    OutlinedButton.icon(
-                      onPressed: () => _prepararYDescargarPdf(orden),
-                      icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
-                      label: const Text('Descargar PDF'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppColors.primary,
-                        side: const BorderSide(color: AppColors.primary),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    // Botón 2: Enviar a SUNAT (al final del día o cuando se verifique)
-                    ElevatedButton.icon(
-                      onPressed: () => _enviarASunat(orden),
-                      icon: const Icon(Icons.send_rounded, size: 16),
-                      label: const Text('Enviar a SUNAT'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primary,
-                        foregroundColor: Colors.white,
-                        elevation: 1,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                      ),
-                    ),
-                  ],
-                )
-              ],
-            ),
-          ),
-        ).animate().fade(delay: Duration(milliseconds: 40 * index)).slideY(begin: 0.05);
-      },
+        ),
+      ],
     );
   }
 
-  Widget _buildListaEmitidas() {
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-      itemCount: _emitidas.length,
-      itemBuilder: (context, index) {
-        final orden = _emitidas[index];
-        final facturaData = orden['factura_data'] ?? {};
-        final nroOrden = orden['numero'] ?? orden['id'].toString().substring(0, 8);
-        final monto = (orden['total'] ?? 0.0).toDouble();
-        final correlativo = facturaData['correlativo'] ?? '00000000';
-        final serie = facturaData['serie'] ?? 'F001';
-
-        return Container(
-          margin: const EdgeInsets.only(bottom: 14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.success.withValues(alpha: 0.3)),
-            boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.02), blurRadius: 8, offset: const Offset(0, 4))],
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(color: AppColors.success.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(12)),
-                  child: const Icon(Icons.check_circle_rounded, color: AppColors.success, size: 26),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('$serie-$correlativo', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: AppColors.primaryDark)),
-                          Text('S/ ${monto.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.success)),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text('ORDEN #$nroOrden · ${orden['cliente_nombre'] ?? 'Sin cliente'}', style: const TextStyle(color: AppColors.greyDark, fontSize: 13)),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          _badge('ACEPTADO POR SUNAT', AppColors.success),
-                          const SizedBox(width: 8),
-                          if (facturaData['created_at'] != null)
-                            _badge(facturaData['created_at'].toString().split('T').first, AppColors.grey),
-                        ],
-                      )
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 16),
-                ElevatedButton.icon(
-                  onPressed: () => _abrirPdfOficial(orden),
-                  icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
-                  label: const Text('Ver PDF SUNAT'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.blueLight,
-                    foregroundColor: AppColors.primary,
-                    elevation: 0,
-                    side: const BorderSide(color: AppColors.accent),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                )
-              ],
-            ),
-          ),
-        ).animate().fade(delay: Duration(milliseconds: 40 * index)).slideY(begin: 0.05);
-      },
+  Widget _estadoChip(String valor, String label) {
+    final sel = _filtroEstadoComprobantes == valor;
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: sel ? AppColors.primary : AppColors.greyDark,
+        ),
+      ),
+      selected: sel,
+      selectedColor: AppColors.blueLight,
+      onSelected: (_) => setState(() => _filtroEstadoComprobantes = valor),
     );
   }
 
-  Widget _buildListaErrores() {
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-      itemCount: _conError.length,
-      itemBuilder: (context, index) {
-        final orden = _conError[index];
-        final facturaData = orden['factura_data'] ?? {};
-        final nroOrden = orden['numero'] ?? orden['id'].toString().substring(0, 8);
-        final monto = (orden['total'] ?? 0.0).toDouble();
-        final mensajeError = facturaData['mensaje_sunat'] ?? 'Error desconocido';
-
-        return Container(
-          margin: const EdgeInsets.only(bottom: 14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.error.withValues(alpha: 0.4)),
-            boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.02), blurRadius: 8, offset: const Offset(0, 4))],
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(color: AppColors.error.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(12)),
-                  child: const Icon(Icons.error_outline_rounded, color: AppColors.error, size: 26),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('ORDEN #$nroOrden', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: AppColors.error)),
-                          Text('S/ ${monto.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.error)),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(orden['cliente_nombre'] ?? 'Sin cliente', style: const TextStyle(color: AppColors.greyDark, fontSize: 13)),
-                      const SizedBox(height: 6),
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(color: AppColors.error.withValues(alpha: 0.05), borderRadius: BorderRadius.circular(8)),
-                        child: Text(mensajeError, style: const TextStyle(color: AppColors.error, fontSize: 12, fontWeight: FontWeight.w600)),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 16),
-                ElevatedButton.icon(
-                  onPressed: () => _enviarASunat(orden),
-                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                  label: const Text('Reintentar Envío'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.error,
-                    foregroundColor: Colors.white,
-                    elevation: 1,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                )
-              ],
+  Widget _emptyState(String titulo, String subtitulo, IconData icon) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 56, color: Colors.grey.shade300),
+            const SizedBox(height: 12),
+            Text(
+              titulo,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: AppColors.primaryDark),
+              textAlign: TextAlign.center,
             ),
-          ),
-        ).animate().fade(delay: Duration(milliseconds: 40 * index)).slideY(begin: 0.05);
-      },
+            const SizedBox(height: 6),
+            Text(
+              subtitulo,
+              style: const TextStyle(color: AppColors.grey, fontSize: 13),
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _badge(String text, Color color) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(color: color.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(8)),
-      child: Text(text, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.bold)),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: color, fontSize: 10.5, fontWeight: FontWeight.w800),
+      ),
     );
   }
 }

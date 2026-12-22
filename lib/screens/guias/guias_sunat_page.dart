@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:app_database/services/sunat_service.dart';
 import 'package:app_database/core/utils/sunat_pdf_generator.dart';
+import 'package:app_database/screens/tesoreria/emitir_comprobante_modal.dart';
 import 'package:printing/printing.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -16,24 +17,32 @@ class _FilaGuiaGRE {
   final String ordenCarga;
   final String numeroCarguioCA;
   final double volumen;
+  final double volumenTotalOrden;
   final String operadorNombre;
   final String codigoMixer;
   final String precinto;
   final String horaSalida;
   final Map<String, dynamic> ventaData;
+  final Map<String, dynamic>? cotizacionData;
+  final List<String> idsOrdenCandidatos;
   Map<String, dynamic>? guiaSunatData;
+  Map<String, dynamic>? facturaSunatData;
 
   _FilaGuiaGRE({
     required this.idCarguio,
     required this.ordenCarga,
     required this.numeroCarguioCA,
     required this.volumen,
+    this.volumenTotalOrden = 0.0,
     required this.operadorNombre,
     required this.codigoMixer,
     required this.precinto,
     required this.horaSalida,
     required this.ventaData,
+    this.cotizacionData,
+    this.idsOrdenCandidatos = const [],
     this.guiaSunatData,
+    this.facturaSunatData,
   });
 
   _GREStatus get status {
@@ -209,23 +218,62 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
         debugPrint('Error cargando carguios_mixers: $e');
       }
 
-      // 3. Guías de remisión registradas en base de datos
+      // 3. Guías de remisión, Cotizaciones y Facturación SUNAT
       List<dynamic> guiasRes = [];
+      List<Map<String, dynamic>> cotizacionesRes = [];
+      List<Map<String, dynamic>> facturasRes = [];
       try {
-        guiasRes = await _supabase.from('guias_remision').select();
+        final extraResults = await Future.wait([
+          _supabase.from('guias_remision').select(),
+          _supabase.from('cotizaciones').select('*, cotizacion_items(*)'),
+          _supabase.from('facturacion_sunat').select().order('created_at', ascending: false),
+        ]);
+        guiasRes = extraResults[0] as List;
+        cotizacionesRes = List<Map<String, dynamic>>.from(extraResults[1] as List);
+        facturasRes = List<Map<String, dynamic>>.from(extraResults[2] as List);
       } catch (e) {
-        debugPrint('Error cargando guias_remision: $e');
+        debugPrint('Error cargando vínculos SUNAT en guías: $e');
       }
 
-      // Mapear guías por carguio_id o cotizacion_id
+      final Map<String, Map<String, dynamic>> cotPorId = {};
+      final Map<String, Map<String, dynamic>> cotPorNumero = {};
+      for (final cot in cotizacionesRes) {
+        cotPorId[cot['id'].toString()] = cot;
+        final nro = (cot['numero_cotizacion'] ?? '').toString().trim();
+        if (nro.isNotEmpty) cotPorNumero[nro] = cot;
+      }
+
+      final Map<String, Map<String, dynamic>> facturaPorTarget = {};
+      for (final f in facturasRes) {
+        final cid = (f['cotizacion_id'] ?? '').toString().trim();
+        if (cid.isEmpty) continue;
+        final prev = facturaPorTarget[cid];
+        if (prev == null || (prev['estado_sunat'] ?? '').toString().toUpperCase() != 'ACEPTADO') {
+          facturaPorTarget[cid] = f;
+        }
+      }
+
+      // Mapear guías por carguio_id
       final Map<String, dynamic> guiasPorCarguio = {};
       for (var g in guiasRes) {
         if (g['carguio_id'] != null) {
           guiasPorCarguio[g['carguio_id'].toString()] = g;
         }
-        if (g['cotizacion_id'] != null) {
-          guiasPorCarguio[g['cotizacion_id'].toString()] = g;
-        }
+      }
+
+      // Agrupar ventas y volúmenes por Cotización (si orden_pedido == COT-...) o por idVenta
+      final Map<String, List<String>> ventasIdsPorGrupo = {};
+      final Map<String, double> volumenPorGrupo = {};
+      for (var c in carguiosRes) {
+        final idV = c['id_venta'].toString();
+        final v = ventasFiltradas.firstWhere((x) => x['id'].toString() == idV, orElse: () => {});
+        if (v.isEmpty) continue;
+        final op = (v['orden_pedido'] ?? '').toString().trim();
+        final cot = (op.isNotEmpty && cotPorNumero.containsKey(op)) ? cotPorNumero[op] : null;
+        final gKey = cot != null ? cot['id'].toString() : idV;
+        ventasIdsPorGrupo.putIfAbsent(gKey, () => []).add(idV);
+        final volC = double.tryParse((c['volumen_carguio'] ?? c['volumen'] ?? 0).toString()) ?? 0.0;
+        volumenPorGrupo[gKey] = (volumenPorGrupo[gKey] ?? 0.0) + volC;
       }
 
       List<_FilaGuiaGRE> allItems = [];
@@ -240,18 +288,43 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
 
         final idCarguio = c['id'].toString();
         final guia = guiasPorCarguio[idCarguio];
+        final op = (venta['orden_pedido'] ?? '').toString().trim();
+        final cot = (op.isNotEmpty && cotPorNumero.containsKey(op))
+            ? cotPorNumero[op]
+            : (guia != null ? cotPorId[guia['cotizacion_id']?.toString() ?? ''] : null);
+        final gKey = cot != null ? cot['id'].toString() : idVenta;
+
+        final cands = <String>{
+          if (cot != null) cot['id'].toString(),
+          idVenta,
+          ...(ventasIdsPorGrupo[gKey] ?? const []),
+          if (guia != null && guia['id'] != null) guia['id'].toString(),
+          if (guia != null && guia['cotizacion_id'] != null) guia['cotizacion_id'].toString(),
+        }.where((s) => s.isNotEmpty).toList();
+
+        Map<String, dynamic>? facturaVinc;
+        for (final idCand in cands) {
+          if (facturaPorTarget.containsKey(idCand)) {
+            facturaVinc = facturaPorTarget[idCand];
+            break;
+          }
+        }
 
         allItems.add(_FilaGuiaGRE(
           idCarguio: idCarguio,
           ordenCarga: c['orden_carga']?.toString() ?? '',
           numeroCarguioCA: c['numero_carguio']?.toString() ?? '',
           volumen: double.tryParse((c['volumen_carguio'] ?? c['volumen'] ?? 0).toString()) ?? 0.0,
+          volumenTotalOrden: volumenPorGrupo[gKey] ?? 0.0,
           operadorNombre: c['operador_nombre']?.toString() ?? '',
           codigoMixer: c['codigo_mixer']?.toString() ?? '',
           precinto: c['precinto']?.toString() ?? '',
           horaSalida: c['hora_salida']?.toString() ?? '',
           ventaData: venta,
+          cotizacionData: cot,
+          idsOrdenCandidatos: cands,
           guiaSunatData: guia,
+          facturaSunatData: facturaVinc,
         ));
       }
 
@@ -279,7 +352,9 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
       );
 
       final nuevaGuia = await _sunatService.registrarGuiaLocal(
-        cotizacionId: fila.ventaData['id']?.toString() ?? fila.idCarguio,
+        cotizacionId: fila.cotizacionData?['id']?.toString() ??
+            fila.ventaData['id']?.toString() ??
+            fila.idCarguio,
         carguioId: fila.idCarguio,
         serie: 'T001',
         correlativo: correlativo,
@@ -298,6 +373,12 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
         : '00000000';
 
     final venta = fila.ventaData;
+    final facturaRefStr = fila.facturaSunatData != null
+        ? SunatService.formatearComprobante(fila.facturaSunatData, conEspacios: true)
+        : '';
+    final tipoCompRefStr = (fila.facturaSunatData?['tipo_comprobante'] == '03')
+        ? 'BOLETA ELECTRÓNICA'
+        : 'FACTURA ELECTRÓNICA';
 
     final dataPDF = {
       'serie_correlativo': 'T001 - $correlativoStr',
@@ -310,7 +391,8 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
       'conductor': fila.operadorNombre,
       'licencia': '',
       'placa': fila.codigoMixer,
-      'factura_ref': '',
+      'factura_ref': facturaRefStr,
+      'tipo_comprobante_ref': tipoCompRefStr,
       'diseno': venta['diseno'] ?? '',
       'slump': venta['slump'] ?? '',
       'huso': venta['huso'] ?? '',
@@ -350,7 +432,9 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
       );
 
       guiaData = await _sunatService.registrarGuiaLocal(
-        cotizacionId: fila.ventaData['id']?.toString() ?? fila.idCarguio,
+        cotizacionId: fila.cotizacionData?['id']?.toString() ??
+            fila.ventaData['id']?.toString() ??
+            fila.idCarguio,
         carguioId: fila.idCarguio,
         serie: 'T001',
         correlativo: correlativo,
@@ -562,6 +646,24 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
           ),
         );
       }
+      _cargarDatos();
+    }
+  }
+
+  Future<void> _facturarDesdeGuia(_FilaGuiaGRE fila) async {
+    final changed = await EmitirComprobanteModal.show(
+      context,
+      cotizacion: fila.cotizacionData,
+      ventaFallback: fila.ventaData,
+      guiasIniciales: [
+        if (fila.guiaSunatData != null) fila.guiaSunatData!,
+      ],
+      volumenDespachadoGuias:
+          fila.volumenTotalOrden > 0 ? fila.volumenTotalOrden : fila.volumen,
+      idsAlternativosVinculo: fila.idsOrdenCandidatos,
+      origen: 'GUIA',
+    );
+    if (changed == true) {
       _cargarDatos();
     }
   }
@@ -1201,6 +1303,52 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
                         spacing: 8,
                         runSpacing: 6,
                         children: [
+                          if ((fila.ventaData['orden_pedido'] ?? '').toString().trim().isNotEmpty)
+                            _chipDetalle(
+                              Icons.request_quote_outlined,
+                              'Ref: ${fila.ventaData['orden_pedido']}',
+                              _kBrandBlue,
+                            ),
+                          if (fila.facturaSunatData != null)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: ((fila.facturaSunatData!['estado_sunat'] ?? '').toString().toUpperCase() == 'ACEPTADO'
+                                        ? _kAccentGreen
+                                        : _kAccentAmber)
+                                    .withOpacity(0.12),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: ((fila.facturaSunatData!['estado_sunat'] ?? '').toString().toUpperCase() == 'ACEPTADO'
+                                          ? _kAccentGreen
+                                          : _kAccentAmber)
+                                      .withOpacity(0.45),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.receipt_long_rounded,
+                                    size: 13,
+                                    color: (fila.facturaSunatData!['estado_sunat'] ?? '').toString().toUpperCase() == 'ACEPTADO'
+                                        ? _kAccentGreen
+                                        : _kAccentAmber,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    'Comprobante: ${SunatService.formatearComprobante(fila.facturaSunatData)}',
+                                    style: TextStyle(
+                                      color: (fila.facturaSunatData!['estado_sunat'] ?? '').toString().toUpperCase() == 'ACEPTADO'
+                                          ? _kAccentGreen
+                                          : const Color(0xFFB45309),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           _chipDetalle(Icons.location_on_outlined, fila.direccionDestino, _kBrandCyan),
                           _chipDetalle(Icons.local_shipping_rounded, 'Mixer: ${fila.codigoMixer.isEmpty ? "Sin asignar" : fila.codigoMixer}', _kBrandNavy),
                           _chipDetalle(Icons.person_outline_rounded, 'Chofer: ${fila.operadorNombre.isEmpty ? "Sin chofer" : fila.operadorNombre}', _kBrandBlue),
@@ -1211,7 +1359,7 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
                         ],
                       ),
 
-                      // Si el estado es ERROR, mostrar aviso visual con el error devuelto por SUNAT
+                       // Si el estado es ERROR, mostrar aviso visual con el error devuelto por SUNAT
                       if (status == _GREStatus.error && fila.mensajeSunat != null) ...[
                         const SizedBox(height: 12),
                         Container(
@@ -1240,14 +1388,22 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
                           ),
                         ),
                       ],
+                      if (MediaQuery.of(context).size.width < 720) ...[
+                        const SizedBox(height: 14),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: _buildBotoneraAcciones(fila, status),
+                        ),
+                      ],
                     ],
                   ),
                 ),
 
-                const SizedBox(width: 20),
-
-                // ─── BOTONES DE ACCIÓN SEGÚN EL FLUJO OBLIGATORIO ───
-                _buildBotoneraAcciones(fila, status),
+                if (MediaQuery.of(context).size.width >= 720) ...[
+                  const SizedBox(width: 20),
+                  // ─── BOTONES DE ACCIÓN SEGÚN EL FLUJO OBLIGATORIO ───
+                  _buildBotoneraAcciones(fila, status),
+                ],
               ],
             ),
           ),
@@ -1287,6 +1443,33 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
     );
   }
 
+  Widget _buildBotonFacturaGuia(_FilaGuiaGRE fila) {
+    final fact = fila.facturaSunatData;
+    final comp = SunatService.formatearComprobante(fact);
+    final aceptado = (fact?['estado_sunat'] ?? '').toString().toUpperCase() == 'ACEPTADO';
+
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: fact == null ? _kBrandCyan : (aceptado ? _kAccentGreen : _kAccentAmber),
+        side: BorderSide(
+          color: fact == null ? _kBrandCyan : (aceptado ? _kAccentGreen : _kAccentAmber),
+          width: 1.4,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      onPressed: () => _facturarDesdeGuia(fila),
+      icon: Icon(
+        fact == null ? Icons.receipt_long_rounded : Icons.verified_outlined,
+        size: 15,
+      ),
+      label: Text(
+        fact == null ? 'Facturar Guía' : 'Factura $comp',
+        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+      ),
+    );
+  }
+
   Widget _buildBotoneraAcciones(_FilaGuiaGRE fila, _GREStatus status) {
     if (status == _GREStatus.pendiente) {
       return Column(
@@ -1319,6 +1502,8 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
             icon: const Icon(Icons.send_rounded, size: 15),
             label: const Text('🚀 Enviar a SUNAT', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
           ),
+          const SizedBox(height: 8),
+          _buildBotonFacturaGuia(fila),
         ],
       );
     }
@@ -1352,6 +1537,8 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
             icon: const Icon(Icons.replay_rounded, size: 16),
             label: const Text('🔄 Reintentar Envío', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
           ),
+          const SizedBox(height: 8),
+          _buildBotonFacturaGuia(fila),
         ],
       );
     }
@@ -1378,6 +1565,8 @@ class _GuiasSunatPageState extends State<GuiasSunatPage> {
           icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
           label: const Text('📄 Ver PDF SUNAT', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
         ),
+        const SizedBox(height: 8),
+        _buildBotonFacturaGuia(fila),
         if (fila.xmlUrl != null && fila.xmlUrl!.isNotEmpty) ...[
           const SizedBox(height: 6),
           TextButton.icon(

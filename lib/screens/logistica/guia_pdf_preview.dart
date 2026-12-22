@@ -1,8 +1,10 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/utils/pdf_generator.dart';
 import '../../core/utils/sunat_pdf_generator.dart';
+import '../../services/sunat_service.dart';
 
 class GuiaPdfPreview extends StatelessWidget {
   final Map<String, dynamic> venta;
@@ -14,6 +16,35 @@ class GuiaPdfPreview extends StatelessWidget {
     String tipoDoc = (venta['tipo_documento']?.toString() ?? '').toUpperCase();
     
     if (tipoDoc == 'FACTURA' || tipoDoc == 'BOLETA') {
+      // Buscar si la cotización u orden ya cuenta con factura/boleta vinculada
+      String facturaRef = '';
+      String tipoCompRef = tipoDoc == 'BOLETA' ? 'BOLETA ELECTRÓNICA' : 'FACTURA ELECTRÓNICA';
+      try {
+        final sb = Supabase.instance.client;
+        final sunat = SunatService();
+        final op = (venta['orden_pedido'] ?? '').toString().trim();
+        final List<String> candIds = [
+          if (venta['id'] != null) venta['id'].toString(),
+        ];
+        if (op.toUpperCase().startsWith('COT-')) {
+          final cot = await sb
+              .from('cotizaciones')
+              .select('id')
+              .eq('numero_cotizacion', op)
+              .maybeSingle();
+          if (cot != null && cot['id'] != null) {
+            candIds.insert(0, cot['id'].toString());
+          }
+        }
+        final fact = await sunat.buscarFacturaVinculada(candIds);
+        if (fact != null) {
+          facturaRef = SunatService.formatearComprobante(fact, conEspacios: true);
+          tipoCompRef = (fact['tipo_comprobante'] == '03')
+              ? 'BOLETA ELECTRÓNICA'
+              : 'FACTURA ELECTRÓNICA';
+        }
+      } catch (_) {}
+
       // Pasar datos individuales para que el generador arme la descripción
       final dataPDF = {
         'serie_correlativo': 'T001 - ${carguio['nro_guia'] ?? '00000000'}',
@@ -26,7 +57,8 @@ class GuiaPdfPreview extends StatelessWidget {
         'conductor': carguio['operador_nombre'] ?? '',
         'licencia': carguio['licencia'] ?? '',
         'placa': carguio['codigo_mixer'] ?? '',
-        'factura_ref': '',
+        'factura_ref': facturaRef,
+        'tipo_comprobante_ref': tipoCompRef,
         // Datos individuales para la descripción (igual que pdf_generator)
         'diseno': venta['diseno'] ?? '',
         'slump': venta['slump'] ?? '',

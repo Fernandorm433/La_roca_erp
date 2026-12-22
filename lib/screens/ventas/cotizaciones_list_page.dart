@@ -4,6 +4,8 @@ import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/utils/cotizacion_pdf_generator.dart';
+import '../../services/sunat_service.dart';
+import '../tesoreria/emitir_comprobante_modal.dart';
 import 'cotizacion_pdf_preview.dart';
 import 'cotizaciones_page.dart';
 import '../home/home_page.dart';
@@ -33,12 +35,40 @@ class _CotizacionesListPageState extends State<CotizacionesListPage> {
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      final d = await _sb.from('cotizaciones')
-          .select('*, cotizacion_items(*)')
-          .order('created_at', ascending: false);
-      setState(() { _all = List<Map<String, dynamic>>.from(d); _shown = _all; });
+      final results = await Future.wait([
+        _sb.from('cotizaciones')
+            .select('*, cotizacion_items(*)')
+            .order('created_at', ascending: false),
+        _sb.from('facturacion_sunat')
+            .select()
+            .order('created_at', ascending: false),
+      ]);
+      final d = List<Map<String, dynamic>>.from(results[0] as List);
+      final facturas = List<Map<String, dynamic>>.from(results[1] as List);
+      final Map<String, Map<String, dynamic>> factPorCot = {};
+      for (final f in facturas) {
+        final cid = (f['cotizacion_id'] ?? '').toString();
+        if (cid.isEmpty) continue;
+        final prev = factPorCot[cid];
+        if (prev == null || (prev['estado_sunat'] ?? '').toString().toUpperCase() != 'ACEPTADO') {
+          factPorCot[cid] = f;
+        }
+      }
+      for (final c in d) {
+        c['_factura_sunat'] = factPorCot[c['id']?.toString() ?? ''];
+      }
+      setState(() { _all = d; _filter(); });
     } catch (e) { _snack('Error: $e', err: true); }
     finally { setState(() => _loading = false); }
+  }
+
+  Future<void> _facturar(Map<String, dynamic> c) async {
+    final changed = await EmitirComprobanteModal.show(
+      context,
+      cotizacion: c,
+      origen: 'COTIZACION',
+    );
+    if (changed == true) _load();
   }
 
   void _filter() {
@@ -231,6 +261,7 @@ class _CotizacionesListPageState extends State<CotizacionesListPage> {
                             if (updated == true) _load();
                           },
                           onPDF: () => _pdf(_shown[i]),
+                          onFacturar: () => _facturar(_shown[i]),
                           onDup: () => _open(cot: _shown[i], dup: true),
                           onEdit: () => _open(cot: _shown[i]),
                           onDel: () => _delete(_shown[i]['id']),
@@ -246,9 +277,9 @@ class _CotizacionesListPageState extends State<CotizacionesListPage> {
 // ─── CARD ─────────────────────────────────────────────────────────────────────
 class _CotCard extends StatelessWidget {
   final Map<String, dynamic> cot;
-  final VoidCallback onTap, onPDF, onDup, onEdit, onDel;
+  final VoidCallback onTap, onPDF, onFacturar, onDup, onEdit, onDel;
   const _CotCard({required this.cot, required this.onTap, required this.onPDF,
-      required this.onDup, required this.onEdit, required this.onDel});
+      required this.onFacturar, required this.onDup, required this.onEdit, required this.onDel});
 
   @override
   Widget build(BuildContext context) {
@@ -268,6 +299,10 @@ class _CotCard extends StatelessWidget {
     final estado = cot['estado'] ?? 'borrador';
     final fmt = NumberFormat('#,##0.00', 'es_PE');
     final isDrive = estado == 'aprobada' || estado == 'enviada';
+    final nroCot = (cot['numero_cotizacion'] ?? '').toString();
+    final factura = cot['_factura_sunat'] as Map<String, dynamic>?;
+    final estadoSunat = (factura?['estado_sunat'] ?? '').toString().toUpperCase();
+    final compStr = SunatService.formatearComprobante(factura);
 
     String creado = '';
     String atencion = '';
@@ -296,6 +331,49 @@ class _CotCard extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (nroCot.isNotEmpty || factura != null) ...[
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                if (nroCot.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                    decoration: BoxDecoration(
+                      color: AppColors.blueLight,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      nroCot,
+                      style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: AppColors.primary),
+                    ),
+                  )
+                else
+                  const SizedBox.shrink(),
+                if (factura != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                    decoration: BoxDecoration(
+                      color: (estadoSunat == 'ACEPTADO'
+                              ? AppColors.success
+                              : (estadoSunat == 'ERROR' ? AppColors.error : AppColors.warning))
+                          .withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      '$compStr · ${estadoSunat == 'ACEPTADO' ? 'SUNAT' : 'BORRADOR'}',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w900,
+                        color: estadoSunat == 'ACEPTADO'
+                            ? AppColors.success
+                            : (estadoSunat == 'ERROR' ? AppColors.error : AppColors.warning),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+          ],
           Center(
             child: Text(
               (cot['cliente_nombre'] ?? 'Sin nombre').toString().toUpperCase(),
@@ -321,6 +399,13 @@ class _CotCard extends StatelessWidget {
                     style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
               ),
             const Spacer(),
+            _IBtn(
+              icon: Icons.receipt_long_rounded,
+              color: factura != null
+                  ? (estadoSunat == 'ACEPTADO' ? AppColors.success : AppColors.warning)
+                  : AppColors.primary,
+              onTap: onFacturar,
+            ),
             _IBtn(icon: Icons.picture_as_pdf_outlined, onTap: onPDF),
             _IBtn(icon: Icons.copy_outlined, onTap: onDup),
             _IBtn(icon: Icons.edit_outlined, onTap: onEdit),

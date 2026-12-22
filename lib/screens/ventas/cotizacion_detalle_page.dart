@@ -4,6 +4,8 @@ import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/utils/cotizacion_pdf_generator.dart';
+import '../../services/sunat_service.dart';
+import '../tesoreria/emitir_comprobante_modal.dart';
 import 'cotizacion_pdf_preview.dart';
 import 'cotizaciones_page.dart';
 import 'requerimiento_page.dart';
@@ -18,13 +20,61 @@ class CotizacionDetallePage extends StatefulWidget {
 
 class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
   final _sb = Supabase.instance.client;
+  final _sunatService = SunatService();
   late Map<String, dynamic> _cot;
+  Map<String, dynamic>? _facturaSunat;
+  List<Map<String, dynamic>> _guiasVinculadas = [];
   bool _loading = false;
+  bool _huboCambios = false;
 
   @override
   void initState() {
     super.initState();
     _cot = widget.cotizacion;
+    _cargarVinculosFacturacion();
+  }
+
+  Future<void> _cargarVinculosFacturacion() async {
+    try {
+      final cotId = _cot['id']?.toString() ?? '';
+      final nroCot = _cot['numero_cotizacion']?.toString();
+      final guias = await _sunatService.buscarGuiasVinculadas(
+        cotizacionId: cotId,
+        numeroCotizacion: nroCot,
+      );
+      final factura = await _sunatService.buscarFacturaVinculada([
+        cotId,
+        ...guias.map((g) => g['id']?.toString() ?? ''),
+        ...guias.map((g) => g['cotizacion_id']?.toString() ?? ''),
+      ]);
+      if (mounted) {
+        setState(() {
+          _guiasVinculadas = guias;
+          _facturaSunat = factura;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _abrirFacturacionDirecta() async {
+    final changed = await EmitirComprobanteModal.show(
+      context,
+      cotizacion: _cot,
+      guiasIniciales: _guiasVinculadas,
+      origen: 'COTIZACION',
+    );
+    if (changed == true && mounted) {
+      _huboCambios = true;
+      try {
+        final d = await _sb
+            .from('cotizaciones')
+            .select('*, cotizacion_items(*)')
+            .eq('id', _cot['id'])
+            .single();
+        if (mounted) setState(() => _cot = d);
+      } catch (_) {}
+      await _cargarVinculosFacturacion();
+    }
   }
 
   List get _items => (_cot['cotizacion_items'] as List? ?? []);
@@ -59,10 +109,6 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
         unidad: i['unidad'] ?? 'M³',
         precioUnitario: double.tryParse(i['precio_unitario'].toString()) ?? 0,
       )).toList();
-      final concretoItem = _items.firstWhere(
-        (i) => (i['tipo'] ?? '').toString().toLowerCase() == 'concreto',
-        orElse: () => _items.isNotEmpty ? _items.first : null,
-      );
       final horaEntregaDt = DateTime.tryParse(_cot['hora_entrega'] ?? '');
       final fechaCreacion = DateTime.tryParse(_cot['created_at'] ?? '') ?? DateTime.now();
 
@@ -250,13 +296,21 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: AppColors.primaryDark),
-          onPressed: () => Navigator.pop(context, _tieneRequerimiento),
+          onPressed: () => Navigator.pop(context, _tieneRequerimiento || _huboCambios),
         ),
         title: Text(_cot['numero_cotizacion'] ?? 'Cotización',
             style: const TextStyle(color: AppColors.primaryDark,
                 fontWeight: FontWeight.bold, fontSize: 16)),
         centerTitle: true,
         actions: [
+          IconButton(
+            tooltip: 'Facturar / Comprobante SUNAT',
+            icon: Icon(
+              Icons.receipt_long_rounded,
+              color: _facturaSunat != null ? AppColors.success : AppColors.primary,
+            ),
+            onPressed: _abrirFacturacionDirecta,
+          ),
           IconButton(
             icon: const Icon(Icons.picture_as_pdf_outlined, color: AppColors.primaryDark),
             onPressed: _generarPdf,
@@ -267,12 +321,13 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
               await Navigator.push(context, MaterialPageRoute(
                 builder: (_) => CotizacionesPage(cotizacionExistente: _cot),
               ));
-              // Reload
+              _huboCambios = true;
               final d = await _sb.from('cotizaciones')
                   .select('*, cotizacion_items(*)')
                   .eq('id', _cot['id'])
                   .single();
               if (mounted) setState(() => _cot = d);
+              await _cargarVinculosFacturacion();
             },
           ),
         ],
@@ -387,6 +442,10 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
                         ],
                       ),
                     ),
+                    const SizedBox(height: 14),
+
+                    // Tarjeta de Facturación Electrónica SUNAT desde la Cotización
+                    _buildSeccionFacturacionSunat(),
                     const SizedBox(height: 100),
                   ]),
                 ),
@@ -439,6 +498,112 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
                   ),
                 ),
             ]),
+    );
+  }
+
+  Widget _buildSeccionFacturacionSunat() {
+    final compStr = SunatService.formatearComprobante(_facturaSunat);
+    final estadoSunat = (_facturaSunat?['estado_sunat'] ?? '').toString().toUpperCase();
+    final guiasStr = _guiasVinculadas
+        .map((g) => SunatService.formatearGuia(g))
+        .where((s) => s.isNotEmpty)
+        .join(', ');
+
+    Color accent = AppColors.primary;
+    String subtitulo = 'Emite la Factura o Boleta directamente desde esta cotización. Se vinculará automáticamente a sus Guías de Remisión.';
+    String btnLabel = 'FACTURAR COTIZACIÓN (SUNAT)';
+    IconData btnIcon = Icons.receipt_long_rounded;
+
+    if (_facturaSunat != null) {
+      if (estadoSunat == 'ACEPTADO') {
+        accent = AppColors.success;
+        subtitulo = 'Comprobante $compStr aceptado por SUNAT (doble facturación bloqueada).';
+        btnLabel = 'VER COMPROBANTE $compStr';
+        btnIcon = Icons.picture_as_pdf_rounded;
+      } else if (estadoSunat == 'ERROR') {
+        accent = AppColors.error;
+        subtitulo = 'Comprobante $compStr observado: ${_facturaSunat?['mensaje_sunat'] ?? 'Revisar datos'}.';
+        btnLabel = 'CORREGIR / REENVIAR $compStr';
+        btnIcon = Icons.refresh_rounded;
+      } else {
+        accent = AppColors.warning;
+        subtitulo = 'Borrador $compStr generado y vinculado. Pendiente de transmisión oficial a SUNAT.';
+        btnLabel = 'DESCARGAR PDF / ENVIAR $compStr';
+        btnIcon = Icons.send_rounded;
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: accent.withValues(alpha: 0.35), width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.receipt_long_rounded, color: accent, size: 20),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'FACTURACIÓN ELECTRÓNICA (SUNAT)',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.primaryDark,
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ),
+              if (_facturaSunat != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    compStr,
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: accent),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            subtitulo,
+            style: const TextStyle(fontSize: 12.5, color: Color(0xFF475569), height: 1.35),
+          ),
+          if (guiasStr.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Guías de Remisión asociadas: $guiasStr',
+              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF0284C7)),
+            ),
+          ],
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _abrirFacturacionDirecta,
+              icon: Icon(btnIcon, color: Colors.white, size: 18),
+              label: Text(
+                btnLabel,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13.5),
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: accent,
+                padding: const EdgeInsets.symmetric(vertical: 13),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                elevation: 0,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -175,7 +175,14 @@ class SunatPdfGenerator {
                         child: pw.Row(
                           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                           children: [
-                            _buildFilaDato('TIPO:', 'FACTURA ELECTRÓNICA', boldFont, baseFont),
+                            _buildFilaDato(
+                              'TIPO:',
+                              (datos['tipo_comprobante_ref']?.toString().isNotEmpty == true)
+                                  ? datos['tipo_comprobante_ref'].toString().toUpperCase()
+                                  : 'FACTURA ELECTRÓNICA',
+                              boldFont,
+                              baseFont,
+                            ),
                             _buildFilaDato('N° DOC:', datos['factura_ref']?.toString().isNotEmpty == true ? datos['factura_ref'] : '-', boldFont, baseFont),
                           ],
                         ),
@@ -284,6 +291,8 @@ class SunatPdfGenerator {
     final subtotal = (datos['subtotal'] as num?)?.toDouble() ?? 0.0;
     final igv = (datos['igv'] as num?)?.toDouble() ?? (subtotal * 0.18);
     final total = (datos['total'] as num?)?.toDouble() ?? (subtotal + igv);
+    final cotizacionRef = (datos['cotizacion_ref'] ?? '').toString().trim();
+    final guiasRef = (datos['guias_ref'] ?? '').toString().trim();
 
     final baseFont = pw.Font.helvetica();
     final boldFont = pw.Font.helveticaBold();
@@ -323,6 +332,10 @@ class SunatPdfGenerator {
                         _buildFilaDato('RUC / DNI:', datos['cliente_documento']?.toString() ?? '-', boldFont, baseFont),
                         pw.SizedBox(height: 3),
                         _buildFilaDato('DIRECCIÓN:', (datos['cliente_direccion'] ?? 'AREQUIPA').toString().toUpperCase(), boldFont, baseFont),
+                        if (guiasRef.isNotEmpty) ...[
+                          pw.SizedBox(height: 3),
+                          _buildFilaDato('GUÍA(S) REMISIÓN:', guiasRef.toUpperCase(), boldFont, baseFont),
+                        ],
                       ],
                     ),
                   ),
@@ -336,7 +349,11 @@ class SunatPdfGenerator {
                         pw.SizedBox(height: 3),
                         _buildFilaDato('MONEDA:', 'SOLES (PEN)', boldFont, baseFont),
                         pw.SizedBox(height: 3),
-                        _buildFilaDato('CONDICIÓN PAGO:', 'CONTADO / CRÉDITO', boldFont, baseFont),
+                        _buildFilaDato('CONDICIÓN PAGO:', (datos['condicion_pago'] ?? 'CONTADO / CRÉDITO').toString().toUpperCase(), boldFont, baseFont),
+                        if (cotizacionRef.isNotEmpty) ...[
+                          pw.SizedBox(height: 3),
+                          _buildFilaDato('COTIZACIÓN / O.P.:', cotizacionRef.toUpperCase(), boldFont, baseFont),
+                        ],
                       ],
                     ),
                   ),
@@ -370,7 +387,7 @@ class SunatPdfGenerator {
                     children: [
                       pw.Text('DEPÓSITOS Y TRANSFERENCIAS (BCP):', style: pw.TextStyle(font: boldFont, fontSize: 7, color: _azulOscuro)),
                       pw.SizedBox(height: 2),
-                      pw.Text('Cta. Cte: 215-7214815-0-34  |  CCI: 002-2150072148150342-4', style: pw.TextStyle(font: baseFont, fontSize: 6.5, color: _negro)),
+                      pw.Text('Cta. Cte: 215-8013634-0-13  |  CCI: 002-2150080136340132-2', style: pw.TextStyle(font: baseFont, fontSize: 6.5, color: _negro)),
                       pw.Text('Titular: NOVACONCRET S.A.C.', style: pw.TextStyle(font: boldFont, fontSize: 6.5, color: _azulOscuro)),
                     ],
                   ),
@@ -409,7 +426,11 @@ class SunatPdfGenerator {
             pw.SizedBox(height: 12),
 
             // ── 5. PIE DE PÁGINA ──────────────────────────────
-            _buildFooterBar(boldFont, baseFont, 'Representación impresa de la Factura Electrónica generada desde el Sistema ERP NOVACONCRET autorizado por SUNAT.'),
+            _buildFooterBar(
+              boldFont,
+              baseFont,
+              'Representación impresa de la ${isFactura ? 'Factura Electrónica' : 'Boleta de Venta Electrónica'} generada desde el Sistema ERP NOVACONCRET autorizado por SUNAT.',
+            ),
           ],
         ),
       ),
@@ -793,11 +814,38 @@ class SunatPdfGenerator {
       pw.FlexColumnWidth(1.5), // TOTAL
     ];
 
-    final headers = ['ITEM', 'CÓDIGO', 'DESCRIPCIÓN', 'CANTIDAD', 'UNIDAD', 'P. UNIT (S/)', 'TOTAL (S/)'];
-    final descripcion = (datos['descripcion']?.toString() ?? 'CONCRETO PREMEZCLADO').replaceAll('\\n', '\n');
-    final volumen = datos['volumen']?.toString() ?? '0.00';
-    final unitario = datos['unitario']?.toString() ?? '0.00';
-    final totalItem = datos['total_item']?.toString() ?? '0.00';
+    final headers = ['ITEM', 'CÓDIGO', 'DESCRIPCIÓN', 'CANTIDAD', 'UNIDAD', 'V. UNIT (S/)', 'SUBTOTAL (S/)'];
+    final rawItems = datos['items'] as List?;
+    final List<Map<String, String>> filas = [];
+
+    if (rawItems != null && rawItems.isNotEmpty) {
+      for (int i = 0; i < rawItems.length; i++) {
+        final it = rawItems[i] as Map;
+        filas.add({
+          'idx': '${i + 1}',
+          'codigo': (it['codigo'] ?? 'CONC0${i + 1}').toString(),
+          'descripcion': (it['descripcion'] ?? 'CONCRETO PREMEZCLADO').toString().replaceAll('\\n', '\n'),
+          'cantidad': (it['cantidad'] ?? '1.00').toString(),
+          'unidad': (it['unidad'] ?? 'M3').toString(),
+          'unitario': (it['unitario'] ?? '0.00').toString(),
+          'total_item': (it['total_item'] ?? '0.00').toString(),
+        });
+      }
+    } else {
+      final descripcion = (datos['descripcion']?.toString() ?? 'CONCRETO PREMEZCLADO').replaceAll('\\n', '\n');
+      final volumen = datos['volumen']?.toString() ?? '0.00';
+      final unitario = datos['unitario']?.toString() ?? '0.00';
+      final totalItem = datos['total_item']?.toString() ?? '0.00';
+      filas.add({
+        'idx': '1',
+        'codigo': 'PD00022',
+        'descripcion': descripcion,
+        'cantidad': volumen,
+        'unidad': 'M3',
+        'unitario': unitario,
+        'total_item': totalItem,
+      });
+    }
 
     return pw.Container(
       decoration: pw.BoxDecoration(
@@ -835,49 +883,52 @@ class SunatPdfGenerator {
               color: _blanco,
               child: pw.Table(
                 columnWidths: {for (int i = 0; i < colWidths.length; i++) i: colWidths[i]},
-                children: [
-                  pw.TableRow(
+                children: filas.map((f) {
+                  return pw.TableRow(
+                    decoration: const pw.BoxDecoration(
+                      border: pw.Border(bottom: pw.BorderSide(color: PdfColor.fromInt(0xFFF1F5F9), width: 0.6)),
+                    ),
                     children: [
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 4),
                         alignment: pw.Alignment.topCenter,
-                        child: pw.Text('1', style: pw.TextStyle(font: bold, fontSize: 8, color: _azulOscuro)),
+                        child: pw.Text(f['idx']!, style: pw.TextStyle(font: bold, fontSize: 8, color: _azulOscuro)),
                       ),
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 4),
                         alignment: pw.Alignment.topCenter,
-                        child: pw.Text('PD00022', style: pw.TextStyle(font: regular, fontSize: 7.5, color: _grisTexto)),
+                        child: pw.Text(f['codigo']!, style: pw.TextStyle(font: regular, fontSize: 7.5, color: _grisTexto)),
                       ),
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 6),
                         child: pw.Text(
-                          descripcion.toUpperCase(),
-                          style: pw.TextStyle(font: bold, fontSize: 8, color: _negro),
+                          f['descripcion']!.toUpperCase(),
+                          style: pw.TextStyle(font: bold, fontSize: 7.8, color: _negro),
                         ),
                       ),
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 4),
                         alignment: pw.Alignment.topCenter,
-                        child: pw.Text(volumen, style: pw.TextStyle(font: bold, fontSize: 8.5, color: _negro)),
+                        child: pw.Text(f['cantidad']!, style: pw.TextStyle(font: bold, fontSize: 8.5, color: _negro)),
                       ),
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 4),
                         alignment: pw.Alignment.topCenter,
-                        child: pw.Text('M3', style: pw.TextStyle(font: regular, fontSize: 8, color: _grisTexto)),
+                        child: pw.Text(f['unidad']!, style: pw.TextStyle(font: regular, fontSize: 8, color: _grisTexto)),
                       ),
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 4),
                         alignment: pw.Alignment.topRight,
-                        child: pw.Text(unitario, style: pw.TextStyle(font: regular, fontSize: 8.5, color: _negro)),
+                        child: pw.Text(f['unitario']!, style: pw.TextStyle(font: regular, fontSize: 8.5, color: _negro)),
                       ),
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+                        padding: const pw.EdgeInsets.symmetric(vertical: 7, horizontal: 6),
                         alignment: pw.Alignment.topRight,
-                        child: pw.Text(totalItem, style: pw.TextStyle(font: bold, fontSize: 8.5, color: _azulOscuro)),
+                        child: pw.Text(f['total_item']!, style: pw.TextStyle(font: bold, fontSize: 8.5, color: _azulOscuro)),
                       ),
                     ],
-                  ),
-                ],
+                  );
+                }).toList(),
               ),
             ),
           ),
