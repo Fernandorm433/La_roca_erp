@@ -56,6 +56,8 @@ dependency_overrides:
   http: ^1.6.0
 
 flutter:
+  config:
+    enable-swift-package-manager: false
   uses-material-design: true
 
   # 👉 Asegúrate de que el logo esté bien declarado aquí
