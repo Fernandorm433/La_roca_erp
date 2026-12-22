@@ -47,12 +47,16 @@
 		<true/>
 		<key>UIStatusBarHidden</key>
 		<false/>
-		<key>CADisableMinimumFrameDurationOnPhone</key>
-		<true/>
-		<key>UIApplicationSupportsIndirectInputEvents</key>
-		<true/>
-		<key>UIStatusBarHidden</key>
-		<false/>
+		<key>BGTaskSchedulerPermittedIdentifiers</key>
+		<array>
+			<string>dev.flutter.background.refresh</string>
+		</array>
+		<key>UIBackgroundModes</key>
+		<array>
+			<string>fetch</string>
+			<string>processing</string>
+			<string>location</string>
+		</array>
 		<key>NSLocationWhenInUseUsageDescription</key>
 		<string>ERP NOVACONCRET necesita acceso a tu ubicación para registrar el posicionamiento en la aplicación.</string>
 		<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

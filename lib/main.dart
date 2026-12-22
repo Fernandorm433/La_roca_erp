@@ -49,7 +49,11 @@ void main() async {
   // INICIALIZAR EL MOTOR DEL GPS EN SEGUNDO PLANO
   // (Solo se activa en móviles nativos Android/iOS, nunca en Web ni Desktop)
   if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-    await initializeService();
+    try {
+      await initializeService();
+    } catch (e) {
+      debugPrint('⚠️ Advertencia: No se pudo inicializar el servicio en segundo plano: $e');
+    }
   }
 
   runApp(
