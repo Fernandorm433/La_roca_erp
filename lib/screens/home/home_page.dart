@@ -22,6 +22,7 @@ import '../costos/costos_page.dart';
 import '../tesoreria/tesoreria_page.dart';
 import '../logistica/gestor_mixers_page.dart';
 import '../planta/mis_carguios_page.dart';
+import '../planta/planta_page.dart';
 import '../ventas/ventas_page.dart';
 import '../ventas/asesores_page.dart';
 import '../ventas/cotizaciones_list_page.dart';
@@ -453,10 +454,23 @@ class _HomePageState extends State<HomePage> {
           
           // VENTAS
           AppMenuItem(
+            titulo: 'Ventas y Seguimiento',
+            icono: Icons.point_of_sale_outlined,
+            pagina: const VentasPage(),
+            seccion: 'VENTAS',
+          ),
+          AppMenuItem(
+            titulo: 'Asesores',
+            icono: Icons.person_pin_circle_outlined,
+            pagina: AsesoresPage(
+              rol: widget.rol,
+              nombreUsuario: widget.nombreUsuario,
+            ),
+          ),
+          AppMenuItem(
             titulo: 'Comercial',
             icono: Icons.storefront_outlined,
             pagina: const ComercialPage(),
-            seccion: 'VENTAS',
           ),
           AppMenuItem(
             titulo: 'Clientes',
@@ -476,6 +490,11 @@ class _HomePageState extends State<HomePage> {
             icono: Icons.precision_manufacturing_outlined,
             pagina: const RequerimientosListPage(),
           ),
+          AppMenuItem(
+            titulo: 'Órdenes de Pedido',
+            icono: Icons.list_alt_rounded,
+            pagina: const OrdenesPedidoPage(),
+          ),
           
           // OPERACIONES
           AppMenuItem(
@@ -483,6 +502,11 @@ class _HomePageState extends State<HomePage> {
             icono: Icons.table_chart_outlined,
             pagina: const ProgramacionPage(),
             seccion: 'OPERACIONES',
+          ),
+          AppMenuItem(
+            titulo: 'Control de Planta',
+            icono: Icons.factory_outlined,
+            pagina: const ControlPlantaPage(),
           ),
           AppMenuItem(
             titulo: 'Bombas',
@@ -493,6 +517,11 @@ class _HomePageState extends State<HomePage> {
             titulo: 'Despachos',
             icono: Icons.local_shipping_outlined,
             pagina: const GestorMixersPage(),
+          ),
+          AppMenuItem(
+            titulo: 'Mis Carguíos',
+            icono: Icons.local_shipping,
+            pagina: const MisCarguiosPage(),
           ),
           AppMenuItem(
             titulo: 'Checklists',
@@ -622,6 +651,7 @@ class _HomePageState extends State<HomePage> {
           'ordenes_pedido': AppMenuItem(titulo: 'Órdenes de Pedido', icono: Icons.list_alt_rounded, pagina: const OrdenesPedidoPage(), seccion: 'EXTRAS'),
           'clientes': AppMenuItem(titulo: 'Directorio Clientes', icono: Icons.people_alt_outlined, pagina: const ClientesPage(), seccion: 'EXTRAS'),
           'programacion': AppMenuItem(titulo: 'Programación', icono: Icons.table_chart_outlined, pagina: const ProgramacionPage(), seccion: 'EXTRAS'),
+          'control_planta': AppMenuItem(titulo: 'Control de Planta', icono: Icons.factory_outlined, pagina: const ControlPlantaPage(), seccion: 'EXTRAS'),
           'bombas': AppMenuItem(titulo: 'Bombas', icono: Icons.fire_truck_outlined, pagina: const GestorBombasPage(), seccion: 'EXTRAS'),
           'despachos': AppMenuItem(titulo: 'Gestor Mixers (Despachos)', icono: Icons.local_shipping_outlined, pagina: const GestorMixersPage(), seccion: 'EXTRAS'),
           'mis_carguios': AppMenuItem(titulo: 'Mis Carguíos', icono: Icons.local_shipping_outlined, pagina: const MisCarguiosPage(), seccion: 'EXTRAS'),

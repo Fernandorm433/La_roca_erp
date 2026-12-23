@@ -2502,6 +2502,7 @@ class _RecursosHumanosPageState extends State<RecursosHumanosPage>
       {'id': 'ordenes_pedido', 'nombre': 'Órdenes de Pedido', 'icono': Icons.list_alt_outlined},
       {'id': 'clientes', 'nombre': 'Directorio Clientes', 'icono': Icons.people_outline},
       {'id': 'programacion', 'nombre': 'Programación', 'icono': Icons.table_chart_outlined},
+      {'id': 'control_planta', 'nombre': 'Control de Planta', 'icono': Icons.factory_outlined},
       {'id': 'bombas', 'nombre': 'Bombas', 'icono': Icons.fire_truck_outlined},
       {'id': 'despachos', 'nombre': 'Gestor Mixers', 'icono': Icons.local_shipping_outlined},
       {'id': 'mis_carguios', 'nombre': 'Mis Carguíos', 'icono': Icons.fire_truck_outlined},
