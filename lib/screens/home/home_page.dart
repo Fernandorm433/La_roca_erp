@@ -45,6 +45,7 @@ import '../gestion/control_combustible_page.dart';
 import 'dart:io';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import '../../core/services/gps_service.dart'; // ← [NUEVO] GPS Service
+import '../../core/services/rrhh_service.dart';
 
 // ─────────────────────────────────────────────────────────────
 // ENUMS Y MODELO
@@ -586,170 +587,19 @@ class _HomePageState extends State<HomePage> {
           ),
         ];
         break;
+      // ─────────────────────────────────────────────────────────
+      // ROL: RECURSOS HUMANOS (RRHH) — Exclusivamente conectado
+      // con su propia área (Mi Perfil, Comunicados y Recursos Humanos).
+      // No tiene vinculación con ninguna otra hoja operativa/comercial.
+      // ─────────────────────────────────────────────────────────
       case RolUsuario.rrhh:
-      default:
         itemsPermitidos = [
-          // ── MI ESPACIO ──────────────────────────────────────
           ...modulosBaseEmpleado,
-
-          // ── GERENCIA ────────────────────────────────────────
           AppMenuItem(
-            titulo: 'Dashboard',
-            icono: Icons.analytics_outlined,
-            pagina: const DashboardGerencial(),
-            seccion: 'GERENCIA',
-          ),
-          AppMenuItem(
-            titulo: 'GPS Flota',
-            icono: Icons.satellite_alt_outlined,
-            pagina: const MapaPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Guías',
-            icono: Icons.description_outlined,
-            pagina: const GuiasMainPage(),
-          ),
-          // [NUEVO] Órdenes de Pedido (externas)
-          AppMenuItem(
-            titulo: 'Órdenes de Pedido',
-            icono: Icons.list_alt_rounded,
-            pagina: const OrdenesPedidoPage(),
-          ),
-          // [NUEVO] Costos: control de gastos y presupuestos
-          AppMenuItem(
-            titulo: 'Costos',
-            icono: Icons.attach_money_rounded,
-            pagina: const CostosPage(),
-          ),
-          // [NUEVO] Tesorería: control financiero, legal, caja chica
-          AppMenuItem(
-            titulo: 'Tesorería',
-            icono: Icons.account_balance_outlined,
-            pagina: const TesoreriaPage(),
-          ),
-          
-
-          // ── VENTAS ──────────────────────────────────────────
-          AppMenuItem(
-            titulo: 'Ventas',
-            icono: Icons.point_of_sale_outlined,
-            pagina: const VentasPage(),
-            seccion: 'VENTAS',
-          ),
-          AppMenuItem(
-            titulo: 'Asesores',
-            icono: Icons.person_pin_circle_outlined,
-            pagina: AsesoresPage(
-              rol: widget.rol,
-              nombreUsuario: widget.nombreUsuario,
-            ),
-          ),
-          // [NUEVO] Comercial: CRM y gestión de cartera de clientes
-          AppMenuItem(
-            titulo: 'Comercial',
-            icono: Icons.business_center_outlined,
-            pagina: const ComercialPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Clientes',
-            icono: Icons.people_alt_outlined,
-            pagina: const ClientesPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Cotizaciones',
-            icono: Icons.request_quote_outlined,
-            pagina: CotizacionesListPage(
-              rol: widget.rol,
-              nombreUsuario: widget.nombreUsuario,
-            ),
-          ),
-          AppMenuItem(
-            titulo: 'Requerimientos',
-            icono: Icons.precision_manufacturing_outlined,
-            pagina: const RequerimientosListPage(),
-          ),
-
-          // ── OPERACIONES ─────────────────────────────────────
-          // [NUEVO] Programación: antes solo visible para rol programacion
-          AppMenuItem(
-            titulo: 'Programación',
-            icono: Icons.table_chart_outlined,
-            pagina: const ProgramacionPage(),
-            seccion: 'OPERACIONES',
-          ),
-          // [NUEVO] Bombas: antes solo visible para rol programacion
-          AppMenuItem(
-            titulo: 'Bombas',
-            icono: Icons.fire_truck_outlined,
-            pagina: const GestorBombasPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Despachos',
-            icono: Icons.local_shipping_outlined,
-            pagina: const GestorMixersPage(),
-          ),
-          // [NUEVO] Checklists: antes solo visible para rol operador
-          AppMenuItem(
-            titulo: 'Checklists',
-            icono: Icons.checklist_outlined,
-            pagina: const ChecklistPage(),
-          ),
-
-          // ── CALIDAD ─────────────────────────────────────────
-          AppMenuItem(
-            titulo: 'Dosificación',
-            icono: Icons.history_edu,
-            pagina: const ControlCalidadPage(),
-            seccion: 'CALIDAD',
-          ),
-          AppMenuItem(
-            titulo: 'Diseños de Mezcla',
-            icono: Icons.science_outlined,
-            pagina: const DisenosMezclaPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Registro de Carguío',
-            icono: Icons.app_registration,
-            pagina: const RegistroCarguioPage(),
-          ),
-          // [NUEVO] Granulometría: antes solo visible para rol calidad
-          AppMenuItem(
-            titulo: 'Granulometría',
-            icono: Icons.grain,
-            pagina: const GranulometriaPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Control de Calidad',
-            icono: Icons.analytics_outlined,
-            pagina: const ControlCalidadProbetasPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Formulario de Probetas',
-            icono: Icons.assignment_outlined,
-            pagina: const FormularioProbetasPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Certificados',
-            icono: Icons.verified_outlined,
-            pagina: const CertificadosCalidadPage(),
-          ),
-
-          // ── GESTIÓN ─────────────────────────────────────────
-          AppMenuItem(
-            titulo: 'Logística',
-            icono: Icons.local_shipping_outlined,
-            pagina: const LogisticaPage(),
-            seccion: 'GESTIÓN',
-          ),
-          AppMenuItem(
-            titulo: 'RRHH',
-            icono: Icons.people_outline,
+            titulo: 'Recursos Humanos',
+            icono: Icons.badge_outlined,
             pagina: const RecursosHumanosPage(),
-          ),
-          AppMenuItem(
-            titulo: 'Liquidaciones',
-            icono: Icons.account_balance_wallet_outlined,
-            pagina: const LiquidacionesPage(),
+            seccion: 'RECURSOS HUMANOS',
           ),
         ];
         break;
@@ -759,7 +609,7 @@ class _HomePageState extends State<HomePage> {
     try {
       final userId = Supabase.instance.client.auth.currentUser?.id;
       if (userId != null) {
-        final data = await Supabase.instance.client.from('permisos_pantallas').select();
+        final data = await RrhhService().obtenerPermisosPantallas();
         List<AppMenuItem> extraItems = [];
         
         final modulosMap = {
@@ -777,6 +627,7 @@ class _HomePageState extends State<HomePage> {
           'mis_carguios': AppMenuItem(titulo: 'Mis Carguíos', icono: Icons.local_shipping_outlined, pagina: const MisCarguiosPage(), seccion: 'EXTRAS'),
           'checklist': AppMenuItem(titulo: 'Checklists', icono: Icons.checklist_outlined, pagina: const ChecklistPage(), seccion: 'EXTRAS'),
           'registro_carguio': AppMenuItem(titulo: 'Registro de Carguío', icono: Icons.app_registration, pagina: const RegistroCarguioPage(), seccion: 'EXTRAS'),
+          'historial_carguios': AppMenuItem(titulo: 'Historial de Carguíos', icono: Icons.history, pagina: const HistorialCarguiosPage(), seccion: 'EXTRAS'),
           'dosificacion': AppMenuItem(titulo: 'Dosificación', icono: Icons.history_edu, pagina: const ControlCalidadPage(), seccion: 'EXTRAS'),
           'disenos_mezcla': AppMenuItem(titulo: 'Diseños de Mezcla', icono: Icons.science_outlined, pagina: const DisenosMezclaPage(), seccion: 'EXTRAS'),
           'granulometria': AppMenuItem(titulo: 'Granulometría', icono: Icons.grain, pagina: const GranulometriaPage(), seccion: 'EXTRAS'),

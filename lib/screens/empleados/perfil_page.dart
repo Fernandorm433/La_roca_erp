@@ -3,16 +3,19 @@
 //  Perfil de Empleado — Supabase + diseño premium + responsive
 // ═══════════════════════════════════════════════════════════════════════════
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/theme/app_colors.dart';
+import '../../core/services/rrhh_service.dart';
 import '../home/home_page.dart';
 import '../../main.dart';
 import 'boletas_page.dart';
 import 'solicitudes_page.dart';
 import 'asistencia_page.dart';
 import 'capacitaciones_page.dart';
+import 'documentos_empleado_page.dart';
 
 // ─── Paleta Corporativa NovaConcret (Azul, Celeste y Gris) ──────────────────
 const _kDarkBg   = Color(0xFF002244); // Deep Navy Corporativo
@@ -28,6 +31,7 @@ class EmpleadoPerfil {
   final String id;
   final String nombre;
   final String apellido;
+  final String dni;
   final String correo;
   final String telefono;
   final String area;
@@ -40,11 +44,18 @@ class EmpleadoPerfil {
   final int documentos;
   final int solicitudes;
   final String rol;
+  final String mofObjetivo;
+  final String mofResponsabilidades;
+  final String mofNormasSeguridad;
+  final String? mofPdfId;
+  final String? mofPdfNombre;
+  final List<Map<String, String>> mensajesPersonalizados;
 
   const EmpleadoPerfil({
     required this.id,
     required this.nombre,
     required this.apellido,
+    this.dni = '',
     required this.correo,
     required this.telefono,
     required this.area,
@@ -57,6 +68,12 @@ class EmpleadoPerfil {
     required this.documentos,
     required this.solicitudes,
     required this.rol,
+    this.mofObjetivo = '',
+    this.mofResponsabilidades = '',
+    this.mofNormasSeguridad = '',
+    this.mofPdfId,
+    this.mofPdfNombre,
+    this.mensajesPersonalizados = const [],
   });
 
   String get nombreCompleto => '$nombre $apellido';
@@ -84,15 +101,19 @@ class EmpleadoPerfil {
     //   cargo     → puesto       email     → correo
     //   activo    → estado       turno     → jornada
     final activo = json['activo'];
+    final estadoStr = json['estado']?.toString();
     return EmpleadoPerfil(
       id:           json['id']?.toString() ?? '',
       nombre:       json['nombres']?.toString() ?? '',
       apellido:     json['apellidos']?.toString() ?? '',
+      dni:          json['dni']?.toString() ?? '',
       correo:       json['email']?.toString() ?? '',
       telefono:     json['telefono']?.toString() ?? '',
       area:         json['area']?.toString() ?? '',
       ubicacion:    json['ubicacion']?.toString() ?? '',
-      estado:       activo == true ? 'Activo' : 'Inactivo',
+      estado:       (estadoStr != null && estadoStr.isNotEmpty)
+          ? estadoStr
+          : (activo == false ? 'Inactivo' : 'Activo'),
       fechaIngreso: json['fecha_ingreso']?.toString() ?? '',
       jornada:      json['turno']?.toString() ?? 'Tiempo Completo',
       fotoUrl:      json['foto_url']?.toString(),
@@ -100,6 +121,13 @@ class EmpleadoPerfil {
       documentos:   (json['documentos'] as num?)?.toInt() ?? 0,
       solicitudes:  (json['solicitudes'] as num?)?.toInt() ?? 0,
       rol:          json['rol']?.toString() ?? 'empleado',
+      mofObjetivo:  json['mof_objetivo']?.toString() ?? '',
+      mofResponsabilidades: json['mof_responsabilidades']?.toString() ?? '',
+      mofNormasSeguridad:   json['mof_normas_seguridad']?.toString() ?? '',
+      mofPdfId:     json['mof_pdf_id']?.toString(),
+      mofPdfNombre: json['mof_pdf_nombre']?.toString(),
+      mensajesPersonalizados:
+          (json['mensajes_personalizados'] as List<Map<String, String>>?) ?? const [],
     );
   }
 
@@ -114,7 +142,7 @@ class EmpleadoPerfil {
     String? ubicacion,
     String? puesto,
   }) => EmpleadoPerfil(
-    id: id, nombre: nombre, apellido: apellido, correo: correo,
+    id: id, nombre: nombre, apellido: apellido, dni: dni, correo: correo,
     telefono:    telefono    ?? this.telefono,
     area:        area,
     ubicacion:   ubicacion   ?? this.ubicacion,
@@ -126,6 +154,12 @@ class EmpleadoPerfil {
     documentos:  documentos,
     solicitudes: solicitudes,
     rol:         rol,
+    mofObjetivo: mofObjetivo,
+    mofResponsabilidades: mofResponsabilidades,
+    mofNormasSeguridad: mofNormasSeguridad,
+    mofPdfId:    mofPdfId,
+    mofPdfNombre: mofPdfNombre,
+    mensajesPersonalizados: mensajesPersonalizados,
   );
 }
 
@@ -213,43 +247,86 @@ class _PerfilPageState extends State<PerfilPage>
 
       final authUser = _supabase.auth.currentUser;
       final uid = widget.empleadoId ?? authUser?.id ?? '';
+      final rrhh = RrhhService();
 
-      Map<String, dynamic>? empleadoRow;
+      // 1. Buscar legajo completo gestionado por RRHH
+      final legajo = await rrhh.obtenerLegajoParaPerfil(
+        uid: uid,
+        email: authUser?.email,
+      );
+
+      final resolvedId = (legajo != null && legajo.empleadoId.isNotEmpty)
+          ? legajo.empleadoId
+          : uid;
+
       int docsCount = 0;
       int solsCount = 0;
+      List<Map<String, String>> mensajesRRHH = [];
 
-      // Conteos protegidos en try-catch individual
-      if (uid.isNotEmpty) {
+      if (resolvedId.isNotEmpty || uid.isNotEmpty) {
         try {
-          final dRes = await _supabase.from('documentos').select('id').eq('empleado_id', uid);
-          docsCount = (dRes as List).length;
+          final docs = await rrhh.listarDocumentosEmpleado(resolvedId, altUid: uid);
+          docsCount = docs.length;
         } catch (_) {}
         try {
-          final sRes = await _supabase.from('solicitudes').select('id').eq('empleado_id', uid);
-          solsCount = (sRes as List).length;
+          final idsFiltro = {
+            if (resolvedId.isNotEmpty) resolvedId,
+            if (uid.isNotEmpty) uid,
+          }.toList();
+          if (idsFiltro.length == 1) {
+            final sRes = await _supabase
+                .from('solicitudes_empleados')
+                .select('id')
+                .eq('empleado_id', idsFiltro.first);
+            solsCount = (sRes as List).length;
+          } else if (idsFiltro.length > 1) {
+            final sRes = await _supabase
+                .from('solicitudes_empleados')
+                .select('id')
+                .inFilter('empleado_id', idsFiltro);
+            solsCount = (sRes as List).length;
+          }
+        } catch (_) {}
+        try {
+          mensajesRRHH = await rrhh.listarMensajesPersonalizadosEmpleado(
+            resolvedId,
+            altUid: uid,
+          );
         } catch (_) {}
       }
 
-      // 1. Buscar en empleados por auth_id o email sin joins rotos de FK
-      if (uid.isNotEmpty) {
-        try {
-          final resLista = await _supabase
-              .from('empleados')
-              .select('''
-                id, nombres, apellidos, email, telefono,
-                area, ubicacion, activo, fecha_ingreso, turno,
-                foto_url, cargo, rol
-              ''')
-              .or('auth_id.eq.$uid,id.eq.$uid,email.eq.${authUser?.email ?? "no-email"}')
-              .limit(1);
+      Map<String, dynamic>? empleadoRow;
 
-          if (resLista.isNotEmpty) {
-            final row = Map<String, dynamic>.from(resLista.first as Map);
-            empleadoRow = { ...row, 'documentos': docsCount, 'solicitudes': solsCount };
-          }
-        } catch (e) {
-          debugPrint('Aviso: no se encontró registro directo en empleados: $e');
-        }
+      if (legajo != null) {
+        empleadoRow = {
+          'id': legajo.empleadoId,
+          'nombres': legajo.nombres,
+          'apellidos': legajo.apellidos,
+          'dni': legajo.dni,
+          'email': legajo.correo.isNotEmpty
+              ? legajo.correo
+              : (authUser?.email ?? 'usuario@novaconcret.com'),
+          'telefono': legajo.telefono.isNotEmpty ? legajo.telefono : 'No registrado',
+          'area': legajo.area,
+          'ubicacion': legajo.ubicacion,
+          'estado': legajo.estado,
+          'activo': legajo.activo,
+          'fecha_ingreso': legajo.fechaIngreso.isNotEmpty
+              ? legajo.fechaIngreso
+              : DateTime.now().toIso8601String().split('T').first,
+          'turno': legajo.jornada,
+          'foto_url': legajo.fotoUrl,
+          'cargo': legajo.cargo.isNotEmpty ? legajo.cargo : widget.rol.name.toUpperCase(),
+          'rol': legajo.rol.isNotEmpty ? legajo.rol : widget.rol.name,
+          'documentos': docsCount,
+          'solicitudes': solsCount,
+          'mof_objetivo': legajo.mofObjetivo,
+          'mof_responsabilidades': legajo.mofResponsabilidades,
+          'mof_normas_seguridad': legajo.mofNormasSeguridad,
+          'mof_pdf_id': legajo.mofPdfId,
+          'mof_pdf_nombre': legajo.mofPdfNombre,
+          'mensajes_personalizados': mensajesRRHH,
+        };
       }
 
       // 2. Fallback: construir perfil desde tabla usuarios
@@ -257,7 +334,7 @@ class _PerfilPageState extends State<PerfilPage>
         try {
           final usuarioRes = await _supabase
               .from('usuarios')
-              .select('id, nombre, rol, telefono, email')
+              .select('id, nombre, rol')
               .eq('id', uid)
               .limit(1);
 
@@ -269,18 +346,21 @@ class _PerfilPageState extends State<PerfilPage>
               'id':           uid,
               'nombres':      partes.isNotEmpty && partes.first.isNotEmpty ? partes.first : (widget.nombre.isNotEmpty ? widget.nombre : 'Usuario'),
               'apellidos':    partes.length > 1 ? partes.sublist(1).join(' ') : 'NovaConcret',
-              'email':        u['email'] ?? authUser?.email ?? 'usuario@novaconcret.com',
-              'telefono':     u['telefono'] ?? '+51 958 316 823',
+              'dni':          '',
+              'email':        authUser?.email ?? 'usuario@novaconcret.com',
+              'telefono':     'Pendiente de registro en RRHH',
               'area':         'NovaConcret Central',
-              'ubicacion':    'Arequipa, Perú',
+              'ubicacion':    'Planta Principal Arequipa',
+              'estado':       'Activo',
               'activo':       true,
-              'fecha_ingreso': '2023-01-01',
+              'fecha_ingreso': DateTime.now().toIso8601String().split('T').first,
               'turno':        'Tiempo Completo',
               'foto_url':     null,
               'cargo':        (u['rol'] ?? widget.rol.name).toString().toUpperCase(),
               'rol':          u['rol'] ?? widget.rol.name,
               'documentos':   docsCount,
               'solicitudes':  solsCount,
+              'mensajes_personalizados': mensajesRRHH,
             };
           }
         } catch (e) {
@@ -514,6 +594,19 @@ class _DesktopLayout extends StatelessWidget {
                   _StatsRow(perfil: perfil),
                   const SizedBox(height: 24),
 
+                  if (perfil.mensajesPersonalizados.isNotEmpty) ...[
+                    _Card(
+                      title: 'Mensajes Personalizados de RRHH',
+                      icon: Icons.mark_email_unread_outlined,
+                      iconColor: const Color(0xFF7C3AED),
+                      iconBg: const Color(0xFFEDE9FE),
+                      child: _MensajesPersonalizadosGrid(
+                        mensajes: perfil.mensajesPersonalizados,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+
                   // Estado laboral
                   _Card(
                     title: 'Estado Laboral',
@@ -627,6 +720,8 @@ class _Sidebar extends StatelessWidget {
                 const SizedBox(height: 16),
 
                 // Info personal
+                if (perfil.dni.isNotEmpty)
+                  _SidebarInfo(Icons.badge_outlined, 'DNI', perfil.dni),
                 _SidebarInfo(Icons.email_outlined,            'Correo',    perfil.correo),
                 _SidebarInfo(Icons.phone_outlined,            'Teléfono',  perfil.telefono),
                 _SidebarInfo(Icons.business_center_outlined,  'Área',      perfil.area),
@@ -731,6 +826,19 @@ class _MobileLayout extends StatelessWidget {
                 // Stats
                 _MobileStatsRow(perfil: perfil),
                 const SizedBox(height: 16),
+
+                if (perfil.mensajesPersonalizados.isNotEmpty) ...[
+                  _Card(
+                    title: 'Mensajes de RRHH',
+                    icon: Icons.mark_email_unread_outlined,
+                    iconColor: const Color(0xFF7C3AED),
+                    iconBg: const Color(0xFFEDE9FE),
+                    child: _MensajesPersonalizadosGrid(
+                      mensajes: perfil.mensajesPersonalizados,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
 
                 // Contacto
                 _Card(
@@ -874,9 +982,28 @@ class _AvatarWidget extends StatelessWidget {
           ),
           child: fotoUrl != null && fotoUrl!.isNotEmpty
               ? ClipOval(
-                  child: Image.network(fotoUrl!, fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => _Initials(iniciales: iniciales, size: size),
-                  ),
+                  child: fotoUrl!.startsWith('data:image')
+                      ? Builder(
+                          builder: (_) {
+                            try {
+                              final b64 = fotoUrl!.split(',').last;
+                              return Image.memory(
+                                base64Decode(b64),
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    _Initials(iniciales: iniciales, size: size),
+                              );
+                            } catch (_) {
+                              return _Initials(iniciales: iniciales, size: size);
+                            }
+                          },
+                        )
+                      : Image.network(
+                          fotoUrl!,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              _Initials(iniciales: iniciales, size: size),
+                        ),
                 )
               : _Initials(iniciales: iniciales, size: size),
         ),
@@ -1203,6 +1330,7 @@ class _EstadoLaboralGrid extends StatelessWidget {
 
     final chips = [
       ('Estado',        perfil.estado,     Colors.green),
+      if (perfil.dni.isNotEmpty) ('DNI', perfil.dni, const Color(0xFF004899)),
       ('Fecha ingreso', fechaFmt,           Colors.blue),
       ('Jornada',       perfil.jornada,    Colors.orange),
       ('Departamento',  perfil.area,       const Color(0xFF0284C7)),
@@ -1314,10 +1442,11 @@ class _ServiciosGrid extends StatelessWidget {
   const _ServiciosGrid({required this.context, required this.perfil});
 
   static const _servicios = [
-    (Icons.receipt_long_outlined, _kAccent,   'Boletas de Pago',      'Ver historial de nómina', 0),
-    (Icons.event_available_outlined, const Color(0xFF004899),'Solicitudes',         'Permisos y ausencias', 1),
-    (Icons.school_outlined,       const Color(0xFF0284C7),  'Capacitaciones',      'Cursos disponibles', 2),
-    (Icons.calendar_month_outlined, Colors.blue,  'Asistencia',          'Registro de entradas/salidas', 3),
+    (Icons.folder_shared_outlined, const Color(0xFF004899), 'Mis Documentos', 'Contratos, DNI, certificados y legajo', 4),
+    (Icons.receipt_long_outlined, _kAccent,   'Recibos y Boletas de Pago', 'Ver y descargar boletas y recibos', 0),
+    (Icons.event_available_outlined, const Color(0xFF004899),'Solicitudes',         'Permisos, vacaciones y ausencias', 1),
+    (Icons.school_outlined,       const Color(0xFF0284C7),  'Capacitaciones',      'Cursos y material disponible', 2),
+    (Icons.calendar_month_outlined, Colors.blue,  'Asistencia',          'Registro de entradas y salidas', 3),
   ];
 
   @override
@@ -1334,6 +1463,7 @@ class _ServiciosGrid extends StatelessWidget {
               case 1: page = SolicitudesPage(empleadoId: perfil.id); break;
               case 2: page = CapacitacionesPage(rol: perfil.rol, empleadoId: perfil.id); break;
               case 3: page = AsistenciaPage(empleadoId: perfil.id); break;
+              case 4: page = DocumentosEmpleadoPage(empleadoId: perfil.id); break;
               default: return;
             }
             Navigator.push(ctx, MaterialPageRoute(builder: (_) => page));
@@ -1477,32 +1607,162 @@ class _CuentaItem extends StatelessWidget {
   );
 }
 
+// ── Mensajes Personalizados de RRHH ───────────────────────────────────────
+class _MensajesPersonalizadosGrid extends StatelessWidget {
+  final List<Map<String, String>> mensajes;
+  const _MensajesPersonalizadosGrid({required this.mensajes});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      child: Column(
+        children: mensajes.map((m) {
+          return Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF5F3FF),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFDDD6FE)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.campaign_rounded,
+                        color: Color(0xFF6D28D9), size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        m['titulo'] ?? 'Mensaje de RRHH',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14,
+                          color: Color(0xFF1E293B),
+                        ),
+                      ),
+                    ),
+                    Text(
+                      m['fecha'] ?? '',
+                      style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  m['mensaje'] ?? '',
+                  style: TextStyle(
+                    color: Colors.grey.shade700,
+                    fontSize: 13,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
 // ── MOF (Manual de Organización y Funciones) grid ─────────────────────────
 class _MofGrid extends StatelessWidget {
   final EmpleadoPerfil perfil;
   const _MofGrid({required this.perfil});
 
+  void _mostrarDetalleMof(
+    BuildContext context, {
+    required String titulo,
+    required String contenido,
+    required IconData icon,
+    required Color color,
+  }) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Row(
+          children: [
+            Icon(icon, color: color),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                titulo,
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Text(
+            contenido,
+            style: const TextStyle(fontSize: 14, height: 1.55),
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            style: FilledButton.styleFrom(backgroundColor: color),
+            child: const Text('Cerrar'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    String funciones = 'Realizar las actividades correspondientes a su puesto garantizando la calidad, seguridad y eficiencia.';
+    String funciones =
+        'Realizar las actividades correspondientes a su puesto garantizando la calidad, seguridad y eficiencia.';
     final r = perfil.rol.toLowerCase();
     final p = perfil.puesto.toLowerCase();
-    
+
     if (r == 'admin') {
-      funciones = 'Supervisar y administrar todas las operaciones del ERP. Controlar accesos y garantizar el buen funcionamiento general de la organización.';
-    } else if (r.contains('operador') || r.contains('produccion') || p.contains('operador')) {
-      funciones = 'Operar equipos y maquinaria siguiendo los estrictos protocolos de seguridad de la planta. Asegurar el cumplimiento de los programas de producción.';
-    } else if (r.contains('ventas') || r.contains('asesor') || r.contains('comercial') || p.contains('comercial')) {
-      funciones = 'Atender a los clientes de forma profesional, generar cotizaciones precisas y realizar el seguimiento integral de las ventas y requerimientos del mercado.';
+      funciones =
+          'Supervisar y administrar todas las operaciones del ERP. Controlar accesos y garantizar el buen funcionamiento general de la organización.';
+    } else if (r.contains('operador') ||
+        r.contains('produccion') ||
+        p.contains('operador')) {
+      funciones =
+          'Operar equipos y maquinaria siguiendo los estrictos protocolos de seguridad de la planta. Asegurar el cumplimiento de los programas de producción.';
+    } else if (r.contains('ventas') ||
+        r.contains('asesor') ||
+        r.contains('comercial') ||
+        p.contains('comercial')) {
+      funciones =
+          'Atender a los clientes de forma profesional, generar cotizaciones precisas y realizar el seguimiento integral de las ventas y requerimientos del mercado.';
     } else if (r.contains('logistica') || p.contains('logistica')) {
-      funciones = 'Gestionar los inventarios de forma óptima, coordinar los despachos y asegurar el abastecimiento oportuno de materiales y equipos para las operaciones.';
+      funciones =
+          'Gestionar los inventarios de forma óptima, coordinar los despachos y asegurar el abastecimiento oportuno de materiales y equipos para las operaciones.';
     } else if (r.contains('calidad') || p.contains('calidad')) {
-      funciones = 'Realizar pruebas de laboratorio exhaustivas, verificar el cumplimiento de las normas técnicas vigentes y aprobar los diseños de mezcla con rigor.';
+      funciones =
+          'Realizar pruebas de laboratorio exhaustivas, verificar el cumplimiento de las normas técnicas vigentes y aprobar los diseños de mezcla con rigor.';
     } else if (r.contains('rrhh') || p.contains('recursos')) {
-      funciones = 'Gestionar el talento humano de la empresa, procesar las planillas correctamente y velar por el bienestar integral y capacitación del personal.';
+      funciones =
+          'Gestionar el talento humano de la empresa, procesar las planillas correctamente y velar por el bienestar integral y capacitación del personal.';
     } else if (r.contains('tesoreria') || p.contains('tesoreria')) {
-      funciones = 'Administrar eficientemente los flujos de caja, realizar pagos y cobros, y mantener al día las obligaciones financieras de la empresa.';
+      funciones =
+          'Administrar eficientemente los flujos de caja, realizar pagos y cobros, y mantener al día las obligaciones financieras de la empresa.';
     }
+
+    final objetivoMostrar = perfil.mofObjetivo.trim().isNotEmpty
+        ? perfil.mofObjetivo.trim()
+        : funciones;
+
+    final responsabilidadesMostrar = perfil.mofResponsabilidades.trim().isNotEmpty
+        ? perfil.mofResponsabilidades.trim()
+        : '• Cumplir puntualmente con las funciones asignadas al puesto de ${perfil.puesto}.\n'
+          '• Reportar avances e incidencias a su jefatura directa.\n'
+          '• Mantener actualizada su documentación laboral ante Recursos Humanos.';
+
+    final normasMostrar = perfil.mofNormasSeguridad.trim().isNotEmpty
+        ? perfil.mofNormasSeguridad.trim()
+        : '• Uso obligatorio de EPP reglamentario en zonas operativas y de planta.\n'
+          '• Cumplir el Reglamento Interno de Trabajo y Seguridad y Salud en el Trabajo (SST).\n'
+          '• Resguardar la confidencialidad de sus credenciales de acceso al ERP.';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
@@ -1535,7 +1795,8 @@ class _MofGrid extends StatelessWidget {
                     color: Colors.white.withOpacity(0.1),
                     shape: BoxShape.circle,
                   ),
-                  child: const Icon(Icons.assignment_turned_in, color: Colors.white, size: 28),
+                  child: const Icon(Icons.assignment_turned_in,
+                      color: Colors.white, size: 28),
                 ),
                 const SizedBox(width: 16),
                 Expanded(
@@ -1543,9 +1804,9 @@ class _MofGrid extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Objetivo del Puesto',
+                        'Objetivo del Puesto · ${perfil.puesto}',
                         style: TextStyle(
-                          color: Colors.white.withOpacity(0.7),
+                          color: Colors.white.withOpacity(0.75),
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
                           letterSpacing: 0.5,
@@ -1553,7 +1814,7 @@ class _MofGrid extends StatelessWidget {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        funciones,
+                        objetivoMostrar,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 13,
@@ -1566,14 +1827,21 @@ class _MofGrid extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           Row(
             children: [
               Expanded(
                 child: _MofChip(
                   icon: Icons.check_circle_outline,
-                  title: 'Responsabilidades',
+                  title: 'Ver Responsabilidades',
                   color: Colors.green.shade600,
+                  onTap: () => _mostrarDetalleMof(
+                    context,
+                    titulo: 'Responsabilidades — ${perfil.puesto}',
+                    contenido: responsabilidadesMostrar,
+                    icon: Icons.check_circle_outline,
+                    color: Colors.green.shade600,
+                  ),
                 ),
               ),
               const SizedBox(width: 12),
@@ -1582,10 +1850,47 @@ class _MofGrid extends StatelessWidget {
                   icon: Icons.security,
                   title: 'Normas y Seguridad',
                   color: Colors.blue.shade600,
+                  onTap: () => _mostrarDetalleMof(
+                    context,
+                    titulo: 'Normas y Seguridad — ${perfil.puesto}',
+                    contenido: normasMostrar,
+                    icon: Icons.security,
+                    color: Colors.blue.shade600,
+                  ),
                 ),
               ),
             ],
-          )
+          ),
+          if (perfil.mofPdfId != null && perfil.mofPdfId!.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () async {
+                  try {
+                    await RrhhService().abrirArchivoMeta(
+                      context,
+                      rowId: perfil.mofPdfId!,
+                      nombreArchivo: perfil.mofPdfNombre ?? 'MOF_${perfil.nombreCompleto}.pdf',
+                    );
+                  } catch (e) {
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Error al abrir MOF: $e'), backgroundColor: Colors.red),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.picture_as_pdf_rounded, size: 18),
+                label: Text('Descargar MOF Oficial (${perfil.mofPdfNombre ?? "PDF"})'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _kPrimary,
+                  side: const BorderSide(color: _kPrimary),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1596,33 +1901,43 @@ class _MofChip extends StatelessWidget {
   final IconData icon;
   final String title;
   final Color color;
+  final VoidCallback? onTap;
 
-  const _MofChip({required this.icon, required this.title, required this.color});
+  const _MofChip({
+    required this.icon,
+    required this.title,
+    required this.color,
+    this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.08),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: color.withOpacity(0.2)),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: color, size: 22),
-          const SizedBox(height: 8),
-          Text(
-            title,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: Theme.of(context).textTheme.bodyLarge?.color,
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+        decoration: BoxDecoration(
+          color: color.withOpacity(0.08),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: color.withOpacity(0.2)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: color, size: 22),
+            const SizedBox(height: 8),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Theme.of(context).textTheme.bodyLarge?.color,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

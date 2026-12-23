@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/theme/app_colors.dart';
+import '../../core/services/rrhh_service.dart';
 
 class ComunicadosPage extends StatefulWidget {
   const ComunicadosPage({super.key});
@@ -32,14 +33,50 @@ class _ComunicadosPageState extends State<ComunicadosPage> {
 
   Future<void> _cargarComunicados() async {
     try {
+      final authUser = supabase.auth.currentUser;
+      final uid = authUser?.id ?? '';
+      final legajo = await RrhhService().obtenerLegajoParaPerfil(
+        uid: uid,
+        email: authUser?.email,
+      );
+      final misIds = <String>{
+        if (uid.isNotEmpty) uid,
+        if (legajo != null && legajo.empleadoId.isNotEmpty) legajo.empleadoId,
+      };
+
       final data = await supabase
           .from('comunicados')
           .select()
-          .order('fecha', ascending: false);
-      setState(() {
-        noticias = data;
-        isLoading = false;
-      });
+          .order('creado_en', ascending: false);
+
+      final procesados = <Map<String, dynamic>>[];
+      for (final raw in (data as List)) {
+        final row = Map<String, dynamic>.from(raw as Map);
+        final tituloRaw = row['titulo']?.toString() ?? '';
+        if (RrhhService.esMensajePersonal(tituloRaw)) {
+          final parsed = RrhhService.parsearMensajePersonal(row);
+          if (parsed != null && misIds.contains(parsed['empleado_id'])) {
+            procesados.add({
+              ...row,
+              'titulo': parsed['titulo'],
+              'es_personal': true,
+              'importancia': 'personal',
+            });
+          }
+        } else {
+          procesados.add({
+            ...row,
+            'es_personal': false,
+          });
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          noticias = procesados;
+          isLoading = false;
+        });
+      }
     } catch (e) {
       setState(() {
         noticias = [
@@ -222,6 +259,7 @@ class _ComunicadosPageState extends State<ComunicadosPage> {
   Widget _buildFiltros() {
     final filtros = [
       {'key': 'todos', 'label': 'Todos', 'icon': Icons.apps},
+      {'key': 'personal', 'label': 'Para mí (RRHH)', 'icon': Icons.person_pin_rounded},
       {'key': 'alta', 'label': 'Importante', 'icon': Icons.warning_amber_rounded},
       {'key': 'media', 'label': 'Aviso', 'icon': Icons.info_outline},
       {'key': 'capacitacion', 'label': 'Capacitación', 'icon': Icons.school_outlined},
@@ -330,6 +368,14 @@ class _ComunicadosPageState extends State<ComunicadosPage> {
         'borderColor': Colors.lightBlue.shade100,
         'accentBar': Colors.lightBlue.shade400,
       },
+      'personal': {
+        'tagColor': const Color(0xFFEDE9FE),
+        'tagText': const Color(0xFF6D28D9),
+        'icon': Icons.mark_email_unread_outlined,
+        'label': 'Mensaje Personal RRHH',
+        'borderColor': const Color(0xFFDDD6FE),
+        'accentBar': const Color(0xFF7C3AED),
+      },
     };
 
     final c = config[importancia] ?? config['media']!;
@@ -434,7 +480,49 @@ class _ComunicadosPageState extends State<ComunicadosPage> {
                         mainAxisAlignment: MainAxisAlignment.end,
                         children: [
                           TextButton.icon(
-                            onPressed: () {},
+                            onPressed: () {
+                              showDialog(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(18),
+                                  ),
+                                  title: Text(
+                                    noticia['titulo']?.toString() ?? 'Comunicado',
+                                    style: const TextStyle(fontWeight: FontWeight.bold),
+                                  ),
+                                  content: SingleChildScrollView(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          'Fecha: ${noticia['fecha'] ?? ''}',
+                                          style: TextStyle(
+                                            color: Colors.grey.shade500,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Text(
+                                          noticia['mensaje']?.toString() ?? '',
+                                          style: const TextStyle(
+                                            fontSize: 14,
+                                            height: 1.5,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  actions: [
+                                    FilledButton(
+                                      onPressed: () => Navigator.pop(ctx),
+                                      child: const Text('Entendido'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                             icon: Icon(Icons.visibility_outlined,
                                 size: 16,
                                 color: (c['tagText'] as Color)),

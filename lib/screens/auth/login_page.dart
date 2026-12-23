@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:firebase_messaging/firebase_messaging.dart'; 
 
 import '../../core/theme/app_colors.dart';
+import '../../core/services/rrhh_service.dart';
 import '../home/home_page.dart';
 import 'change_password_page.dart';
 
@@ -79,18 +80,30 @@ class _LoginPageState extends State<LoginPage> {
       final user = res.user;
 
       if (user != null) {
-        // 👉 3. LLAMADA A LA FUNCIÓN AQUÍ (Antes de redirigir al Home)
-        await _registrarTokenDispositivo();
-
         final data = await supabase
             .from('usuarios')
             .select('rol, nombre, requiere_cambio_password')
-            .eq('id', user.id) 
+            .eq('id', user.id)
             .maybeSingle();
 
-        final String rolString = data?['rol'] ?? 'operador';
-        final String nombreDB = data?['nombre'] ?? 'Usuario';
-        final bool requiereCambio = data?['requiere_cambio_password'] ?? false;
+        final revocado = await RrhhService().esAccesoRevocado(user.id);
+        if (data == null || revocado) {
+          await supabase.auth.signOut();
+          _mostrarError(
+            'Este acceso fue eliminado o desactivado por Recursos Humanos.',
+          );
+          return;
+        }
+
+        // 👉 3. LLAMADA A LA FUNCIÓN AQUÍ (Antes de redirigir al Home)
+        await _registrarTokenDispositivo();
+        if (user.email != null) {
+          await RrhhService().registrarEmailUsuario(user.id, user.email!);
+        }
+
+        final String rolString = data['rol'] ?? 'empleados';
+        final String nombreDB = data['nombre'] ?? 'Usuario';
+        final bool requiereCambio = data['requiere_cambio_password'] ?? false;
 
         final RolUsuario rolAsignado = _obtenerRolDesdeString(rolString);
 

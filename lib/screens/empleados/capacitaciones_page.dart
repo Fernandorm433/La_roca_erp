@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:intl/intl.dart';
-import '../../core/theme/app_colors.dart';
+import '../../core/services/rrhh_service.dart';
 
 class CapacitacionesPage extends StatefulWidget {
   final String rol;
@@ -38,6 +37,7 @@ class _CapacitacionesPageState extends State<CapacitacionesPage> {
 
       final List<Map<String, dynamic>> list = [];
       for (var row in res) {
+        if (RrhhService.esMetaRow(row['titulo']?.toString())) continue;
         final compList = row['capacitaciones_completadas'] as List<dynamic>? ?? [];
         final userComp = compList.firstWhere(
           (c) => c['empleado_id'] == widget.empleadoId,
@@ -75,17 +75,12 @@ class _CapacitacionesPageState extends State<CapacitacionesPage> {
   Future<void> _descargarPdf(String urlOrFilename) async {
     if (urlOrFilename.isEmpty) return;
     try {
-      String url = urlOrFilename;
-      if (!url.startsWith('http')) {
-        // Es un archivo en el bucket
-        url = _supabase.storage.from('capacitaciones').getPublicUrl(urlOrFilename);
-      }
-      final uri = Uri.parse(url);
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      } else {
-        throw 'No se pudo abrir $url';
-      }
+      await RrhhService().abrirUrlODataUri(
+        context,
+        urlOrDataUri: urlOrFilename,
+        nombreArchivo: 'material_capacitacion.pdf',
+        bucketIfRelative: 'capacitaciones',
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

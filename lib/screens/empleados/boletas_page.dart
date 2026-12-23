@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:url_launcher/url_launcher.dart';
+import '../../core/services/rrhh_service.dart';
 import '../../core/theme/app_colors.dart';
 
 class BoletasPage extends StatefulWidget {
@@ -12,8 +12,8 @@ class BoletasPage extends StatefulWidget {
 }
 
 class _BoletasPageState extends State<BoletasPage> {
-  final _supabase = Supabase.instance.client;
-  List<FileObject> _boletas = [];
+  final _rrhh = RrhhService();
+  List<Map<String, dynamic>> _boletas = [];
   bool _loading = true;
 
   @override
@@ -24,61 +24,54 @@ class _BoletasPageState extends State<BoletasPage> {
 
   Future<void> _fetchBoletas() async {
     try {
-      final List<FileObject> objects = await _supabase.storage.from('boletas').list();
-      
-      // Filtrar boletas del usuario: formato esperado boleta_{empleadoId}_{mesAnio}.pdf
-      final userBoletas = objects.where((obj) => obj.name.contains(widget.empleadoId) && obj.name.endsWith('.pdf')).toList();
-      
-      // Ordenar por nombre descendente (asumiendo que el nombre tiene el mes/año)
-      userBoletas.sort((a, b) => b.name.compareTo(a.name));
-
+      final authUid = Supabase.instance.client.auth.currentUser?.id;
+      final list = await _rrhh.listarBoletasEmpleado(
+        widget.empleadoId,
+        altUid: authUid,
+      );
       if (mounted) {
         setState(() {
-          _boletas = userBoletas;
+          _boletas = list;
           _loading = false;
         });
       }
     } catch (e) {
       debugPrint('Error fetch boletas: $e');
-      if (mounted) {
-        setState(() => _loading = false);
-      }
+      if (mounted) setState(() => _loading = false);
     }
   }
 
-  Future<void> _descargarBoleta(String fileName) async {
+  Future<void> _abrirBoleta(Map<String, dynamic> boleta) async {
     try {
-      final url = _supabase.storage.from('boletas').getPublicUrl(fileName);
-      final uri = Uri.parse(url);
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      } else {
-        throw 'No se pudo abrir el enlace';
-      }
+      await _rrhh.abrirArchivoMeta(
+        context,
+        rowId: boleta['id'].toString(),
+        nombreArchivo: boleta['archivo_nombre']?.toString() ??
+            'recibo_${boleta['periodo']}.pdf',
+        bucketFallback: boleta['origen'] == 'bucket' ? 'boletas' : null,
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error al descargar: $e'), backgroundColor: Colors.red),
+        SnackBar(content: Text('Error al abrir recibo: $e'), backgroundColor: Colors.red),
       );
     }
   }
 
-  String _formatearNombreMes(String filename) {
-    // boleta_id_YYYY-MM.pdf -> extraer YYYY-MM
-    final regex = RegExp(r'(\d{4}-\d{2})');
-    final match = regex.firstMatch(filename);
+  String _formatearPeriodo(String raw) {
+    final regex = RegExp(r'(\d{4})-(\d{2})');
+    final match = regex.firstMatch(raw);
     if (match != null) {
-      final dateStr = match.group(0)!; // 2026-05
-      final parts = dateStr.split('-');
-      if (parts.length == 2) {
-        const meses = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
-        int? m = int.tryParse(parts[1]);
-        if (m != null && m >= 1 && m <= 12) {
-          return '${meses[m - 1]} ${parts[0]}';
-        }
+      const meses = [
+        'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+        'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+      ];
+      final m = int.tryParse(match.group(2)!);
+      if (m != null && m >= 1 && m <= 12) {
+        return '${meses[m - 1]} ${match.group(1)}';
       }
     }
-    return filename;
+    return raw;
   }
 
   @override
@@ -86,7 +79,10 @@ class _BoletasPageState extends State<BoletasPage> {
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
-        title: const Text('Mis Boletas de Pago', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+        title: const Text(
+          'Mis Recibos y Boletas de Pago',
+          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+        ),
         elevation: 0,
         backgroundColor: Colors.transparent,
       ),
@@ -100,10 +96,7 @@ class _BoletasPageState extends State<BoletasPage> {
                   itemCount: _boletas.length,
                   itemBuilder: (context, index) {
                     final boleta = _boletas[index];
-                    final isActual = index == 0;
-                    final nombreFormateado = _formatearNombreMes(boleta.name);
-
-                    return _buildBoletaCard(boleta.name, nombreFormateado, isActual);
+                    return _buildBoletaCard(boleta, index == 0);
                   },
                 ),
     );
@@ -117,12 +110,16 @@ class _BoletasPageState extends State<BoletasPage> {
           Icon(Icons.receipt_long_outlined, size: 80, color: Colors.grey.shade300),
           const SizedBox(height: 16),
           Text(
-            'No hay boletas disponibles',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.grey.shade600),
+            'No hay recibos ni boletas disponibles',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: Colors.grey.shade600,
+            ),
           ),
           const SizedBox(height: 8),
           Text(
-            'RRHH aún no ha subido tus boletas de pago.',
+            'RRHH aún no ha cargado recibos o boletas en tu expediente.',
             style: TextStyle(color: Colors.grey.shade500),
           ),
         ],
@@ -130,7 +127,11 @@ class _BoletasPageState extends State<BoletasPage> {
     );
   }
 
-  Widget _buildBoletaCard(String fileName, String nombreFormateado, bool isActual) {
+  Widget _buildBoletaCard(Map<String, dynamic> boleta, bool isActual) {
+    final periodoFmt = _formatearPeriodo(boleta['periodo']?.toString() ?? '');
+    final concepto = boleta['concepto']?.toString() ?? 'Boleta de Pago';
+    final neto = (boleta['total_neto'] as num?)?.toDouble() ?? 0.0;
+
     return Container(
       margin: const EdgeInsets.only(bottom: 16),
       decoration: BoxDecoration(
@@ -148,7 +149,7 @@ class _BoletasPageState extends State<BoletasPage> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
-          onTap: () => _descargarBoleta(fileName),
+          onTap: () => _abrirBoleta(boleta),
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Row(
@@ -159,7 +160,7 @@ class _BoletasPageState extends State<BoletasPage> {
                     gradient: LinearGradient(
                       colors: isActual
                           ? [AppColors.accent, AppColors.primary]
-                          : [Colors.grey.shade300, Colors.grey.shade400],
+                          : [Colors.blueGrey.shade300, Colors.blueGrey.shade400],
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
                     ),
@@ -173,16 +174,18 @@ class _BoletasPageState extends State<BoletasPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        nombreFormateado,
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                        '$concepto · $periodoFmt',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15.5),
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        isActual ? 'Última boleta' : 'Boleta archivada',
+                        neto > 0
+                            ? 'Neto: S/ ${neto.toStringAsFixed(2)}  •  ${isActual ? "Reciente" : "Archivado"}'
+                            : (isActual ? 'Último recibo cargado' : 'Recibo archivado'),
                         style: TextStyle(
                           color: isActual ? AppColors.accent : AppColors.grey,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],

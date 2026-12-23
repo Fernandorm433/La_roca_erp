@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:app_database/core/services/notificacion_service.dart';
+import 'core/services/rrhh_service.dart';
 import 'core/utils/map_utils.dart';
 
 // NUEVOS IMPORTS PARA EL GPS EN SEGUNDO PLANO Y FIRESTORE
@@ -341,9 +342,16 @@ class _AuthGateState extends State<AuthGate> {
             .eq('id', session.user.id) 
             .maybeSingle();
 
+        final revocado = await RrhhService().esAccesoRevocado(session.user.id);
+        if (data == null || revocado) {
+          await Supabase.instance.client.auth.signOut();
+          _irALogin();
+          return;
+        }
+
         debugPrint("🔍 [AuthGate] Datos recibidos: $data");
-        final String rolString = data?['rol'] ?? 'operador';
-        final String nombreDB = data?['nombre'] ?? 'Usuario'; 
+        final String rolString = data['rol'] ?? 'empleados';
+        final String nombreDB = data['nombre'] ?? 'Usuario'; 
 
         final RolUsuario rolAsignado = _obtenerRolDesdeString(rolString);
  
