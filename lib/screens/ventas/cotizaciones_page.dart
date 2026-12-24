@@ -135,6 +135,13 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
   // PASO 2
   List<_ItemLocal> _items = [];
   bool _guardando = false;
+  ModoDecimalesCotizacion _modoDecimales = ModoDecimalesCotizacion.conDecimales;
+
+  bool get _cantSinDecimales =>
+      _modoDecimales == ModoDecimalesCotizacion.sinDecimalesTodo;
+  bool get _montosSinDecimales =>
+      _modoDecimales == ModoDecimalesCotizacion.sinDecimalesTodo ||
+      _modoDecimales == ModoDecimalesCotizacion.sinDecimalesSoloMontos;
 
   bool get _esEdicion => widget.cotizacionExistente != null;
   bool get _esAdmin =>
@@ -317,21 +324,25 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
       }
     }
     final rawItems = src['cotizacion_items'] as List? ?? [];
-    _items = rawItems.map((i) => _ItemLocal(
-      tipo: i['tipo'] ?? 'Concreto',
-      descripcion: i['descripcion'] ?? '',
-      detalles: parseDetalles(i['detalles']),
-      cantidad: double.tryParse(i['cantidad'].toString()) ?? 0,
-      unidad: i['unidad'] ?? 'M³',
-      precioUnitario: double.tryParse(i['precio_unitario'].toString()) ?? 0,
-      resistencia: i['resistencia'] ?? '',
-      elemento: i['elemento'] ?? '',
-      slump: i['slump'] ?? '',
-      huso: i['huso'] ?? '',
-      cemento: i['tipo_cemento'] ?? '',
-      tipoVaciado: i['bombeable'] == true ? 'BOMBEABLE' : 'DIRECTO',
-      aditivo: i['aditivo'] ?? '',
-    )).toList();
+    _modoDecimales = extraerModoDecimales(rawItems);
+    _items = rawItems.map((i) {
+      final mapItem = Map<dynamic, dynamic>.from(i as Map);
+      return _ItemLocal(
+        tipo: i['tipo'] ?? 'Concreto',
+        descripcion: i['descripcion'] ?? '',
+        detalles: parseDetalles(i['detalles']),
+        cantidad: extraerCantidadItem(mapItem),
+        unidad: i['unidad'] ?? 'M³',
+        precioUnitario: extraerPrecioItem(mapItem),
+        resistencia: i['resistencia'] ?? '',
+        elemento: i['elemento'] ?? '',
+        slump: i['slump'] ?? '',
+        huso: i['huso'] ?? '',
+        cemento: i['tipo_cemento'] ?? '',
+        tipoVaciado: i['bombeable'] == true ? 'BOMBEABLE' : 'DIRECTO',
+        aditivo: i['aditivo'] ?? '',
+      );
+    }).toList();
   }
 
   // ─── BÚSQUEDA INTELIGENTE DE CLIENTES ────────────────────────────────────
@@ -514,13 +525,170 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
   }
 
   // ─── TOTALES ─────────────────────────────────────────────────────────────
+  double _subtotalItem(_ItemLocal it) {
+    final c = _cantSinDecimales ? it.cantidad.roundToDouble() : it.cantidad;
+    final p = _montosSinDecimales ? it.precioUnitario.roundToDouble() : it.precioUnitario;
+    final raw = c * p;
+    return _montosSinDecimales ? raw.roundToDouble() : raw;
+  }
+
   /// El precio por M³ ya incluye IGV. La suma de ítems es el Total bruto.
-  double get _total => _items.fold(0.0, (s, i) => s + i.subtotal);
+  double get _total {
+    final sum = _items.fold(0.0, (s, i) => s + _subtotalItem(i));
+    return _montosSinDecimales ? sum.roundToDouble() : ((sum * 100).roundToDouble() / 100.0);
+  }
+
   double get _igvPct => _tipoComprobante == 'Recibo' ? 0 : 18;
+
   /// Base imponible (Subtotal sin IGV): Total / 1.18
-  double get _sub => _igvPct > 0 ? ((_total / (1 + _igvPct / 100) * 100).roundToDouble() / 100.0) : _total;
+  double get _sub {
+    if (_igvPct <= 0) return _total;
+    if (_montosSinDecimales) {
+      return (_total / (1 + _igvPct / 100)).roundToDouble();
+    }
+    return (_total / (1 + _igvPct / 100) * 100).roundToDouble() / 100.0;
+  }
+
   /// IGV: Total - Subtotal
-  double get _igvM => ((_total - _sub) * 100).roundToDouble() / 100.0;
+  double get _igvM => _montosSinDecimales
+      ? (_total - _sub).roundToDouble()
+      : (((_total - _sub) * 100).roundToDouble() / 100.0);
+
+  void _confirmarModoDecimales() {
+    ModoDecimalesCotizacion seleccionTemporal = _modoDecimales;
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) {
+          Widget opcionTile({
+            required ModoDecimalesCotizacion modo,
+            required IconData icon,
+            required String titulo,
+            required String subtitulo,
+          }) {
+            final activo = seleccionTemporal == modo;
+            return InkWell(
+              onTap: () => setD(() => seleccionTemporal = modo),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: activo ? const Color(0xFFF0F9FF) : Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: activo ? AppColors.primary : Colors.grey.shade300,
+                    width: activo ? 1.8 : 1,
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      activo ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+                      color: activo ? AppColors.primary : Colors.grey,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(icon, size: 16, color: AppColors.primaryDark),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  titulo,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13.5,
+                                    color: activo ? AppColors.primaryDark : const Color(0xFF1E293B),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            subtitulo,
+                            style: TextStyle(fontSize: 12, color: Colors.grey.shade600, height: 1.35),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          return AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: const Row(
+              children: [
+                Icon(Icons.calculate_outlined, color: AppColors.primaryDark),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Confirmar Uso de Decimales',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    opcionTile(
+                      modo: ModoDecimalesCotizacion.conDecimales,
+                      icon: Icons.precision_manufacturing_outlined,
+                      titulo: 'Con decimales (Por defecto · Sin redondear)',
+                      subtitulo:
+                          'Respeta exactamente todos los decimales ingresados (ej. 2.5457 m³) y muestra los importes con decimales.',
+                    ),
+                    opcionTile(
+                      modo: ModoDecimalesCotizacion.sinDecimalesSoloMontos,
+                      icon: Icons.payments_outlined,
+                      titulo: 'Caso especial: Importes sin decimales',
+                      subtitulo:
+                          'Mantiene la cantidad exacta (ej. 2.5457 m³), pero redondea Subtotal, IGV y Total a soles enteros sin decimales.',
+                    ),
+                    opcionTile(
+                      modo: ModoDecimalesCotizacion.sinDecimalesTodo,
+                      icon: Icons.exposure_zero_rounded,
+                      titulo: 'Caso especial: Todo sin decimales',
+                      subtitulo:
+                          'Redondea tanto las cantidades (ej. 2.5457 → 3) como todos los importes a números enteros sin decimales.',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancelar'),
+              ),
+              FilledButton.icon(
+                onPressed: () {
+                  setState(() => _modoDecimales = seleccionTemporal);
+                  Navigator.pop(ctx);
+                },
+                style: FilledButton.styleFrom(backgroundColor: AppColors.primaryDark),
+                icon: const Icon(Icons.check_circle_outline, size: 18),
+                label: const Text('Confirmar Formato'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   String? _numeroGeneradoLocal;
 
@@ -629,22 +797,35 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
         }
       }
 
-      final itemsPayload = _items.asMap().entries.map((e) => {
-        'cotizacion_id': cotId,
-        'tipo': e.value.tipo,
-        'descripcion': e.value.descripcion,
-        'detalles': e.value.detalles,
-        'cantidad': e.value.cantidad,
-        'unidad': e.value.unidad,
-        'precio_unitario': e.value.precioUnitario,
-        'resistencia': e.value.resistencia,
-        'elemento': e.value.elemento,
-        'slump': e.value.slump,
-        'huso': e.value.huso,
-        'tipo_cemento': e.value.cemento,
-        'bombeable': e.value.tipoVaciado == 'BOMBEABLE',
-        'aditivo': e.value.aditivo,
-        'orden': e.key,
+      final itemsPayload = _items.asMap().entries.map((e) {
+        final cantGuardar = _cantSinDecimales
+            ? e.value.cantidad.roundToDouble()
+            : e.value.cantidad;
+        final precGuardar = _montosSinDecimales
+            ? e.value.precioUnitario.roundToDouble()
+            : e.value.precioUnitario;
+        return {
+          'cotizacion_id': cotId,
+          'tipo': e.value.tipo,
+          'descripcion': e.value.descripcion,
+          'detalles': construirDetallesConMeta(
+            detallesVisibles: e.value.detalles,
+            cantidad: cantGuardar,
+            precioUnitario: precGuardar,
+            modoDecimales: _modoDecimales,
+          ),
+          'cantidad': cantGuardar,
+          'unidad': e.value.unidad,
+          'precio_unitario': precGuardar,
+          'resistencia': e.value.resistencia,
+          'elemento': e.value.elemento,
+          'slump': e.value.slump,
+          'huso': e.value.huso,
+          'tipo_cemento': e.value.cemento,
+          'bombeable': e.value.tipoVaciado == 'BOMBEABLE',
+          'aditivo': e.value.aditivo,
+          'orden': e.key,
+        };
       }).toList();
 
       await _sb.from('cotizacion_items').insert(itemsPayload);
@@ -696,6 +877,7 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
         subTotalCustom: _sub,
         igvMontoCustom: _igvM,
         totalCustom: _total,
+        modoDecimales: _modoDecimales,
         items: _items.map((i) => i.toPdf()).toList(),
       );
       if (mounted) {
@@ -1361,8 +1543,78 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
 
   // ─── PASO 2: PRODUCTOS ────────────────────────────────────────────────────
   Widget _buildPaso2() {
-    final fmt = NumberFormat('#,##0.00', 'es_PE');
+    String fmtMonto(double v) =>
+        formatearMontoCotizacion(v, sinDecimales: _montosSinDecimales);
+    final esCasoEspecial = _modoDecimales != ModoDecimalesCotizacion.conDecimales;
+    final etiquetaModo = switch (_modoDecimales) {
+      ModoDecimalesCotizacion.conDecimales => 'Con decimales exactos (Sin redondear)',
+      ModoDecimalesCotizacion.sinDecimalesSoloMontos => 'Caso especial: Importes sin decimales',
+      ModoDecimalesCotizacion.sinDecimalesTodo => 'Caso especial: Todo sin decimales',
+    };
+
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      // Botón de confirmación para casos especiales: Con decimales vs Sin decimales
+      InkWell(
+        onTap: _confirmarModoDecimales,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: BoxDecoration(
+            color: esCasoEspecial ? const Color(0xFFFFFBEB) : Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: esCasoEspecial ? const Color(0xFFF59E0B) : const Color(0xFFBAE6FD),
+              width: 1.3,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                esCasoEspecial ? Icons.warning_amber_rounded : Icons.calculate_outlined,
+                color: esCasoEspecial ? const Color(0xFFD97706) : AppColors.primary,
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      etiquetaModo,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        color: esCasoEspecial ? const Color(0xFFB45309) : AppColors.primaryDark,
+                      ),
+                    ),
+                    Text(
+                      'Toca aquí solo en casos especiales para confirmar con o sin decimales',
+                      style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: AppColors.primaryDark.withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text(
+                  'Cambiar',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.primaryDark,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+
       if (_items.isEmpty)
         Center(
           child: Padding(
@@ -1381,6 +1633,8 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
       else ...[
         ..._items.asMap().entries.map((e) => _ItemCard(
           item: e.value,
+          cantSinDecimales: _cantSinDecimales,
+          montosSinDecimales: _montosSinDecimales,
           onEdit: () => _modalProducto(editar: e.value, index: e.key),
           onDel: () => setState(() => _items.removeAt(e.key)),
         )),
@@ -1406,20 +1660,20 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
             children: [
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 Text('Subtotal (Base Imponible):', style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
-                Text('S/ ${fmt.format(_sub)}',
+                Text('S/ ${fmtMonto(_sub)}',
                     style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Color(0xFF1E293B))),
               ]),
               const SizedBox(height: 6),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 Text('I.G.V. (${_igvPct.toStringAsFixed(0)}%):',
                     style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
-                Text('S/ ${fmt.format(_igvM)}',
+                Text('S/ ${fmtMonto(_igvM)}',
                     style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Color(0xFF1E293B))),
               ]),
               const Divider(height: 18, color: Color(0xFFE2E8F0)),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 const Text('Total (Inc. IGV):', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.primaryDark)),
-                Text('S/ ${fmt.format(_total)}',
+                Text('S/ ${fmtMonto(_total)}',
                     style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: AppColors.primaryDark)),
               ]),
             ],
@@ -1428,7 +1682,7 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
       ] else ...[
         Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
           const Text('Total:', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-          Text('S/ ${fmt.format(_total)}',
+          Text('S/ ${fmtMonto(_total)}',
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppColors.primaryDark)),
         ]),
       ],
@@ -1529,8 +1783,12 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
     final servNomCtrl = TextEditingController(text: editar?.tipo == 'Servicio' ? editar!.descripcion : '');
     final servDescCtrl = TextEditingController(
         text: editar?.detalles.isNotEmpty == true ? editar!.detalles.first : '');
-    final cantCtrl = TextEditingController(text: editar != null ? editar.cantidad.toString() : '1');
-    final precCtrl = TextEditingController(text: editar != null ? editar.precioUnitario.toString() : '0');
+    final cantCtrl = TextEditingController(
+      text: editar != null ? formatearCantidadCotizacion(editar.cantidad) : '1',
+    );
+    final precCtrl = TextEditingController(
+      text: editar != null ? formatearCantidadCotizacion(editar.precioUnitario) : '0',
+    );
     String huso = editar?.huso ?? '57';
     String slump = editar?.slump ?? '4" - 6"';
     String cemento = editar?.cemento ?? 'YURA 1P';
@@ -1646,9 +1904,32 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
                     ],
 
                     const SizedBox(height: 14),
-                    const Text('CANTIDAD Y PRECIO',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold,
-                            color: AppColors.primaryDark, letterSpacing: .8)),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('CANTIDAD Y PRECIO',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold,
+                                color: AppColors.primaryDark, letterSpacing: .8)),
+                        TextButton.icon(
+                          onPressed: () async {
+                            _confirmarModoDecimales();
+                            setM(() {});
+                          },
+                          icon: const Icon(Icons.calculate_outlined, size: 15),
+                          label: Text(
+                            _modoDecimales == ModoDecimalesCotizacion.conDecimales
+                                ? 'Con decimales'
+                                : 'Sin decimales',
+                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                          ),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ],
+                    ),
                     const SizedBox(height: 10),
                     Row(children: [
                       Expanded(child: TextFormField(
@@ -1684,8 +1965,8 @@ class _CotizacionesPageState extends State<CotizacionesPage> {
                               side: const BorderSide(color: AppColors.primaryDark)),
                         ),
                         onPressed: () {
-                          final cant = double.tryParse(cantCtrl.text) ?? 0;
-                          final prec = double.tryParse(precCtrl.text) ?? 0;
+                          final cant = double.tryParse(cantCtrl.text.trim().replaceAll(',', '.')) ?? 0;
+                          final prec = double.tryParse(precCtrl.text.trim().replaceAll(',', '.')) ?? 0;
                           if (cant <= 0 || prec <= 0) {
                             ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
                               content: Text('Ingresa cantidad y precio válidos'),
@@ -1791,11 +2072,27 @@ class _Campo extends StatelessWidget {
 
 class _ItemCard extends StatelessWidget {
   final _ItemLocal item;
+  final bool cantSinDecimales;
+  final bool montosSinDecimales;
   final VoidCallback onEdit, onDel;
-  const _ItemCard({required this.item, required this.onEdit, required this.onDel});
+  const _ItemCard({
+    required this.item,
+    this.cantSinDecimales = false,
+    this.montosSinDecimales = false,
+    required this.onEdit,
+    required this.onDel,
+  });
   @override
   Widget build(BuildContext context) {
-    final fmt = NumberFormat('#,##0.00', 'es_PE');
+    final cantTxt = formatearCantidadCotizacion(
+      item.cantidad,
+      sinDecimales: cantSinDecimales,
+    );
+    final precTxt = formatearMontoCotizacion(
+      item.precioUnitario,
+      sinDecimales: montosSinDecimales,
+      preservarDecimalesExtra: true,
+    );
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
@@ -1809,7 +2106,7 @@ class _ItemCard extends StatelessWidget {
           Text(item.descripcion,
               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A))),
           const SizedBox(height: 4),
-          Text('Cantidad: ${item.cantidad}  |  Unit: S/ ${fmt.format(item.precioUnitario)}',
+          Text('Cantidad: $cantTxt ${item.unidad}  |  Unit: S/ $precTxt',
               style: const TextStyle(fontSize: 12, color: AppColors.grey)),
         ])),
         IconButton(icon: const Icon(Icons.edit_outlined, size: 20, color: AppColors.primary), onPressed: onEdit),

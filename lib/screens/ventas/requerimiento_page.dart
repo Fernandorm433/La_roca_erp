@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/services/notificacion_service.dart';
+import '../../core/utils/cotizacion_pdf_generator.dart';
 
 class RequerimientoPage extends StatefulWidget {
   final Map<String, dynamic> cotizacion;
@@ -93,7 +94,7 @@ class _RequerimientoPageState extends State<RequerimientoPage> {
             ? '$baseCode-ITEM${idx + 1}'
             : baseCode;
 
-        final volItem = double.tryParse((it['cantidad'] ?? '0').toString()) ?? 0.0;
+        final volItem = extraerCantidadItem(Map<dynamic, dynamic>.from(it as Map));
 
         final esBombeable = (it['bombeable'] == true) ||
             (it['tipo_vaciado']?.toString().toUpperCase() == 'BOMBEABLE') ||
@@ -261,7 +262,7 @@ class _RequerimientoPageState extends State<RequerimientoPage> {
           ...concretoItems.asMap().entries.map((entry) {
             final idx = entry.key + 1;
             final it = entry.value;
-            final cant = double.tryParse((it['cantidad'] ?? '0').toString()) ?? 0.0;
+            final cant = extraerCantidadItem(Map<dynamic, dynamic>.from(it as Map));
             final resistencia = it['resistencia']?.toString() ?? '';
             final disenoStr = resistencia.isNotEmpty ? "F'c = $resistencia" : (it['descripcion'] ?? '');
             final elemento = (it['elemento']?.toString() ?? '').toUpperCase();
@@ -305,7 +306,7 @@ class _RequerimientoPageState extends State<RequerimientoPage> {
                         ),
                       ),
                       Text(
-                        '${cant.toStringAsFixed(cant % 1 == 0 ? 0 : 1)} m³',
+                        '${formatearCantidadCotizacion(cant)} m³',
                         style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: AppColors.primaryDark),
                       ),
                     ],

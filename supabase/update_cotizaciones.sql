@@ -8,3 +8,8 @@ ADD COLUMN IF NOT EXISTS estado_pago TEXT DEFAULT 'POR CANCELAR' CHECK (estado_p
 UPDATE cotizaciones
 SET estado_pago = 'POR CANCELAR'
 WHERE monto_pagado = 0;
+
+-- Ampliar precisión de decimales en cotizacion_items (para cantidades exactas como 2.5457)
+ALTER TABLE cotizacion_items
+  ALTER COLUMN cantidad TYPE NUMERIC(14,6),
+  ALTER COLUMN precio_unitario TYPE NUMERIC(14,6);

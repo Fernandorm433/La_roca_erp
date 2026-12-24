@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../core/utils/cotizacion_pdf_generator.dart';
 
 class SunatService {
   final _supabase = Supabase.instance.client;
@@ -32,17 +33,27 @@ class SunatService {
   }
 
   static double calcularTotalCotizacion(Map<String, dynamic> cot, List<dynamic> items) {
+    final modoDec = extraerModoDecimales(items);
+    final cantSinDec = modoDec == ModoDecimalesCotizacion.sinDecimalesTodo;
+    final montosSinDec = modoDec == ModoDecimalesCotizacion.sinDecimalesTodo ||
+        modoDec == ModoDecimalesCotizacion.sinDecimalesSoloMontos;
     double itemsTotal = 0;
     for (final i in items) {
-      final c = double.tryParse(i['cantidad']?.toString() ?? '0') ?? 0;
-      final p = double.tryParse(i['precio_unitario']?.toString() ?? '0') ?? 0;
-      itemsTotal += c * p;
+      if (i is Map) {
+        final cRaw = extraerCantidadItem(i);
+        final pRaw = extraerPrecioItem(i);
+        final c = cantSinDec ? cRaw.roundToDouble() : cRaw;
+        final p = montosSinDec ? pRaw.roundToDouble() : pRaw;
+        itemsTotal += montosSinDec ? (c * p).roundToDouble() : (c * p);
+      }
     }
     double total = double.tryParse(cot['total']?.toString() ?? '0') ?? 0;
-    if (itemsTotal > 0 && (total == 0 || (total > itemsTotal && (total - itemsTotal) > 0.05))) {
+    if (itemsTotal > 0 && (total == 0 || (total - itemsTotal).abs() > 0.05)) {
       total = itemsTotal;
     }
-    return (total * 100).roundToDouble() / 100.0;
+    return montosSinDec
+        ? total.roundToDouble()
+        : ((total * 100).roundToDouble() / 100.0);
   }
 
   /// Busca si ya existe una factura/boleta vinculada a cualquiera de los IDs candidatos
@@ -924,8 +935,9 @@ class SunatService {
 
     double rawSumItems = 0.0;
     for (final it in items) {
-      final c = double.tryParse(it['cantidad']?.toString() ?? '0') ?? 0;
-      final p = double.tryParse(it['precio_unitario']?.toString() ?? '0') ?? 0;
+      final m = it is Map ? it : <dynamic, dynamic>{};
+      final c = extraerCantidadItem(m);
+      final p = extraerPrecioItem(m);
       rawSumItems += c * p;
     }
 
@@ -933,8 +945,9 @@ class SunatService {
     if (items.isNotEmpty && rawSumItems > 0 && (rawSumItems - total).abs() < 0.50) {
       for (int i = 0; i < items.length; i++) {
         final it = items[i];
-        final cant = double.tryParse(it['cantidad']?.toString() ?? '0') ?? 0;
-        final pConIgv = double.tryParse(it['precio_unitario']?.toString() ?? '0') ?? 0;
+        final m = it is Map ? it : <dynamic, dynamic>{};
+        final cant = extraerCantidadItem(m);
+        final pConIgv = extraerPrecioItem(m);
         final itemTotalConIgv = cant * pConIgv;
         final itemSubSinIgv = itemTotalConIgv / 1.18;
         final vUnitSinIgv = cant > 0 ? (itemSubSinIgv / cant) : 0.0;
@@ -955,7 +968,7 @@ class SunatService {
         pdfItems.add({
           'codigo': (it['codigo'] ?? 'CONC0${i + 1}').toString(),
           'descripcion': desc,
-          'cantidad': cant.toStringAsFixed(2),
+          'cantidad': formatearCantidadCotizacion(cant),
           'unidad': (it['unidad'] ?? 'M3').toString().replaceAll('³', '3').toUpperCase(),
           'unitario': vUnitSinIgv.toStringAsFixed(2),
           'total_item': itemSubSinIgv.toStringAsFixed(2),
@@ -964,7 +977,10 @@ class SunatService {
     } else {
       final vol = volumenFallback ??
           double.tryParse((ventaFallback?['volumen'] ?? '0').toString()) ??
-          items.fold<double>(0.0, (s, it) => s + (double.tryParse(it['cantidad']?.toString() ?? '0') ?? 0));
+          items.fold<double>(
+            0.0,
+            (s, it) => s + (it is Map ? extraerCantidadItem(it) : 0.0),
+          );
       final cantFinal = vol > 0 ? vol : 1.0;
       final vUnitSinIgv = subtotal / cantFinal;
 

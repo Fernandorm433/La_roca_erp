@@ -101,14 +101,18 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
 
   Future<void> _generarPdf() async {
     try {
-      final items = _items.map((i) => ItemCotizacion(
-        tipo: i['tipo'] ?? 'Concreto',
-        descripcion: i['descripcion'] ?? '',
-        detalles: parseDetalles(i['detalles']),
-        cantidad: double.tryParse(i['cantidad'].toString()) ?? 0,
-        unidad: i['unidad'] ?? 'M³',
-        precioUnitario: double.tryParse(i['precio_unitario'].toString()) ?? 0,
-      )).toList();
+      final modoDec = extraerModoDecimales(_items);
+      final items = _items.map((i) {
+        final m = Map<dynamic, dynamic>.from(i as Map);
+        return ItemCotizacion(
+          tipo: i['tipo'] ?? 'Concreto',
+          descripcion: i['descripcion'] ?? '',
+          detalles: parseDetalles(i['detalles']),
+          cantidad: extraerCantidadItem(m),
+          unidad: i['unidad'] ?? 'M³',
+          precioUnitario: extraerPrecioItem(m),
+        );
+      }).toList();
       final horaEntregaDt = DateTime.tryParse(_cot['hora_entrega'] ?? '');
       final fechaCreacion = DateTime.tryParse(_cot['created_at'] ?? '') ?? DateTime.now();
 
@@ -151,6 +155,7 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
         subTotalCustom: subtotal,
         igvMontoCustom: igvMonto,
         totalCustom: dbTotal,
+        modoDecimales: modoDec,
         items: items,
       );
       
@@ -188,19 +193,33 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
     try {
       final cotId = _cot['id'];
       
-      // Update each item in cotizacion_items
+      final modoDec = extraerModoDecimales(_items);
+      // Update each item in cotizacion_items preserving exact decimal metadata
       for (var entry in nuevosVolumenes.entries) {
+        final existing = _items.firstWhere(
+          (x) => x['id']?.toString() == entry.key,
+          orElse: () => <String, dynamic>{},
+        );
+        final m = Map<dynamic, dynamic>.from(existing as Map);
+        final pUnit = extraerPrecioItem(m);
         await _sb.from('cotizacion_items').update({
           'cantidad': entry.value,
+          'detalles': construirDetallesConMeta(
+            detallesVisibles: parseDetalles(existing['detalles']),
+            cantidad: entry.value,
+            precioUnitario: pUnit,
+            modoDecimales: modoDec,
+          ),
         }).eq('id', entry.key);
       }
       
       // Recalculate totals with new volumes
       double total = 0;
       for (var item in _items) {
+        final m = Map<dynamic, dynamic>.from(item as Map);
         final itemId = item['id']?.toString() ?? '';
-        final cant = nuevosVolumenes[itemId] ?? (double.tryParse(item['cantidad'].toString()) ?? 0);
-        final pUnit = double.tryParse(item['precio_unitario'].toString()) ?? 0;
+        final cant = nuevosVolumenes[itemId] ?? extraerCantidadItem(m);
+        final pUnit = extraerPrecioItem(m);
         total += cant * pUnit;
       }
       total = (total * 100).roundToDouble() / 100.0;
@@ -272,20 +291,35 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
 
   @override
   Widget build(BuildContext context) {
-    final fmt = NumberFormat('#,##0.00', 'es_PE');
+    final modoDec = extraerModoDecimales(_items);
+    final cantSinDec = modoDec == ModoDecimalesCotizacion.sinDecimalesTodo;
+    final montosSinDec = modoDec == ModoDecimalesCotizacion.sinDecimalesTodo ||
+        modoDec == ModoDecimalesCotizacion.sinDecimalesSoloMontos;
+    String fmtMonto(double v) =>
+        formatearMontoCotizacion(v, sinDecimales: montosSinDec);
     double itemsTotal = 0;
     for (var i in _items) {
-      final c = double.tryParse(i['cantidad']?.toString() ?? '0') ?? 0;
-      final p = double.tryParse(i['precio_unitario']?.toString() ?? '0') ?? 0;
-      itemsTotal += c * p;
+      final m = Map<dynamic, dynamic>.from(i as Map);
+      final cRaw = extraerCantidadItem(m);
+      final pRaw = extraerPrecioItem(m);
+      final c = cantSinDec ? cRaw.roundToDouble() : cRaw;
+      final p = montosSinDec ? pRaw.roundToDouble() : pRaw;
+      itemsTotal += montosSinDec ? (c * p).roundToDouble() : (c * p);
     }
     double total = double.tryParse(_cot['total']?.toString() ?? '0') ?? 0;
-    if (itemsTotal > 0 && (total == 0 || (total > itemsTotal && (total - itemsTotal) > 0.05))) {
+    if (itemsTotal > 0 && (total == 0 || (total - itemsTotal).abs() > 0.05)) {
       total = itemsTotal;
     }
+    if (montosSinDec) total = total.roundToDouble();
     final igvPct = double.tryParse(_cot['igv_porcentaje']?.toString() ?? '18') ?? 18;
-    final subtotal = igvPct > 0 ? ((total / (1 + igvPct / 100) * 100).roundToDouble() / 100.0) : total;
-    final igvMonto = ((total - subtotal) * 100).roundToDouble() / 100.0;
+    final subtotal = igvPct > 0
+        ? (montosSinDec
+            ? (total / (1 + igvPct / 100)).roundToDouble()
+            : ((total / (1 + igvPct / 100) * 100).roundToDouble() / 100.0))
+        : total;
+    final igvMonto = montosSinDec
+        ? (total - subtotal).roundToDouble()
+        : (((total - subtotal) * 100).roundToDouble() / 100.0);
     final fecha = DateTime.tryParse(_cot['created_at'] ?? '')?.toLocal();
     final horaEntrega = DateTime.tryParse(_cot['hora_entrega'] ?? '')?.toLocal();
 
@@ -388,7 +422,11 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
                         style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold,
                             color: AppColors.primaryDark, letterSpacing: .8)),
                     const SizedBox(height: 8),
-                    ..._items.map((i) => _ItemTile(item: i, fmt: fmt)),
+                    ..._items.map((i) => _ItemTile(
+                          item: Map<String, dynamic>.from(i as Map),
+                          cantSinDecimales: cantSinDec,
+                          montosSinDecimales: montosSinDec,
+                        )),
                     const SizedBox(height: 12),
 
                     // Totales con desglose de IGV
@@ -413,7 +451,7 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
                             children: [
                               Text('Subtotal (Base Imponible):',
                                   style: TextStyle(color: Colors.grey.shade600, fontSize: 13)),
-                              Text('S/ ${fmt.format(subtotal)}',
+                              Text('S/ ${fmtMonto(subtotal)}',
                                   style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: Color(0xFF1E293B))),
                             ],
                           ),
@@ -423,7 +461,7 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
                             children: [
                               Text('I.G.V. (${igvPct.toStringAsFixed(0)}%):',
                                   style: TextStyle(color: Colors.grey.shade600, fontSize: 13)),
-                              Text('S/ ${fmt.format(igvMonto)}',
+                              Text('S/ ${fmtMonto(igvMonto)}',
                                   style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: Color(0xFF1E293B))),
                             ],
                           ),
@@ -434,7 +472,7 @@ class _CotizacionDetallePageState extends State<CotizacionDetallePage> {
                               const Text('TOTAL',
                                   style: TextStyle(color: AppColors.primaryDark,
                                       fontWeight: FontWeight.bold, fontSize: 16)),
-                              Text('S/ ${fmt.format(total)}',
+                              Text('S/ ${fmtMonto(total)}',
                                   style: const TextStyle(color: AppColors.primaryDark,
                                       fontWeight: FontWeight.w900, fontSize: 22)),
                             ],
@@ -646,15 +684,29 @@ class _Row extends StatelessWidget {
 
 class _ItemTile extends StatelessWidget {
   final Map<String, dynamic> item;
-  final NumberFormat fmt;
-  const _ItemTile({required this.item, required this.fmt});
+  final bool cantSinDecimales;
+  final bool montosSinDecimales;
+  const _ItemTile({
+    required this.item,
+    this.cantSinDecimales = false,
+    this.montosSinDecimales = false,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final cant = double.tryParse(item['cantidad']?.toString() ?? '0') ?? 0;
-    final precio = double.tryParse(item['precio_unitario']?.toString() ?? '0') ?? 0;
-    final sub = cant * precio;
+    final cantRaw = extraerCantidadItem(item);
+    final precioRaw = extraerPrecioItem(item);
+    final cant = cantSinDecimales ? cantRaw.roundToDouble() : cantRaw;
+    final precio = montosSinDecimales ? precioRaw.roundToDouble() : precioRaw;
+    final sub = montosSinDecimales ? (cant * precio).roundToDouble() : (cant * precio);
     final detalles = parseDetalles(item['detalles']);
+    final cantTxt = formatearCantidadCotizacion(cantRaw, sinDecimales: cantSinDecimales);
+    final precTxt = formatearMontoCotizacion(
+      precioRaw,
+      sinDecimales: montosSinDecimales,
+      preservarDecimalesExtra: true,
+    );
+    final subTxt = formatearMontoCotizacion(sub, sinDecimales: montosSinDecimales);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -674,9 +726,9 @@ class _ItemTile extends StatelessWidget {
         ],
         const SizedBox(height: 8),
         Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text('${cant.toStringAsFixed(cant.truncateToDouble() == cant ? 0 : 1)} ${item['unidad'] ?? ''} × S/ ${fmt.format(precio)}',
+          Text('$cantTxt ${item['unidad'] ?? ''} × S/ $precTxt',
               style: const TextStyle(fontSize: 12, color: Colors.grey)),
-          Text('S/ ${fmt.format(sub)}',
+          Text('S/ $subTxt',
               style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.primaryDark)),
         ]),
       ]),
@@ -715,7 +767,9 @@ class _EditRequerimientoModalState extends State<_EditRequerimientoModal> {
     }
     for (var it in _concretoItems) {
       final id = it['id']?.toString() ?? '';
-      _volCtrls[id] = TextEditingController(text: it['cantidad']?.toString() ?? '0');
+      _volCtrls[id] = TextEditingController(
+        text: formatearCantidadCotizacion(extraerCantidadItem(it)),
+      );
     }
   }
 
@@ -763,7 +817,7 @@ class _EditRequerimientoModalState extends State<_EditRequerimientoModal> {
     final Map<String, double> vols = {};
     for (var it in _concretoItems) {
       final id = it['id']?.toString() ?? '';
-      final v = double.tryParse(_volCtrls[id]?.text ?? '0') ?? 0;
+      final v = double.tryParse((_volCtrls[id]?.text ?? '0').trim().replaceAll(',', '.')) ?? 0;
       if (v <= 0) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('El volumen de "${it['descripcion'] ?? 'Concreto'}" debe ser mayor a 0.')));
         return;

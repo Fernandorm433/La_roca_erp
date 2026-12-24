@@ -113,15 +113,19 @@ class _CotizacionesListPageState extends State<CotizacionesListPage> {
 
   Future<void> _pdf(Map<String, dynamic> c) async {
     try {
-      final items = (c['cotizacion_items'] as List? ?? []).map((i) => ItemCotizacion(
-        tipo: i['tipo'] ?? 'Concreto',
-        descripcion: i['descripcion'] ?? '',
-        detalles: parseDetalles(i['detalles']),
-        cantidad: double.tryParse(i['cantidad'].toString()) ?? 0,
-        unidad: i['unidad'] ?? 'M³',
-        precioUnitario: double.tryParse(i['precio_unitario'].toString()) ?? 0,
-      )).toList();
       final rawItems = c['cotizacion_items'] as List? ?? [];
+      final modoDec = extraerModoDecimales(rawItems);
+      final items = rawItems.map((i) {
+        final m = Map<dynamic, dynamic>.from(i as Map);
+        return ItemCotizacion(
+          tipo: i['tipo'] ?? 'Concreto',
+          descripcion: i['descripcion'] ?? '',
+          detalles: parseDetalles(i['detalles']),
+          cantidad: extraerCantidadItem(m),
+          unidad: i['unidad'] ?? 'M³',
+          precioUnitario: extraerPrecioItem(m),
+        );
+      }).toList();
       final concretoItems = rawItems.where(
         (i) => (i['tipo'] ?? '').toString().toLowerCase() == 'concreto',
       ).toList();
@@ -153,6 +157,7 @@ class _CotizacionesListPageState extends State<CotizacionesListPage> {
         subTotalCustom: double.tryParse(c['subtotal']?.toString() ?? ''),
         igvMontoCustom: double.tryParse(c['igv_monto']?.toString() ?? ''),
         totalCustom: double.tryParse(c['total']?.toString() ?? ''),
+        modoDecimales: modoDec,
         items: items,
       );
       if (mounted) {
@@ -285,19 +290,27 @@ class _CotCard extends StatelessWidget {
   Widget build(BuildContext context) {
     double total = double.tryParse(cot['total']?.toString() ?? '0') ?? 0;
     final rawItems = cot['cotizacion_items'] as List<dynamic>? ?? [];
+    final modoDec = extraerModoDecimales(rawItems);
+    final cantSinDec = modoDec == ModoDecimalesCotizacion.sinDecimalesTodo;
+    final montosSinDec = modoDec == ModoDecimalesCotizacion.sinDecimalesTodo ||
+        modoDec == ModoDecimalesCotizacion.sinDecimalesSoloMontos;
     if (rawItems.isNotEmpty) {
       double itemsTotal = 0;
       for (var it in rawItems) {
-        final cant = double.tryParse(it['cantidad']?.toString() ?? '0') ?? 0;
-        final pUnit = double.tryParse(it['precio_unitario']?.toString() ?? '0') ?? 0;
-        itemsTotal += cant * pUnit;
+        final m = Map<dynamic, dynamic>.from(it as Map);
+        final cantRaw = extraerCantidadItem(m);
+        final pRaw = extraerPrecioItem(m);
+        final cant = cantSinDec ? cantRaw.roundToDouble() : cantRaw;
+        final pUnit = montosSinDec ? pRaw.roundToDouble() : pRaw;
+        itemsTotal += montosSinDec ? (cant * pUnit).roundToDouble() : (cant * pUnit);
       }
-      if (itemsTotal > 0 && total > itemsTotal && (total - itemsTotal) > 0.05) {
+      if (itemsTotal > 0 && (total == 0 || (total - itemsTotal).abs() > 0.05)) {
         total = itemsTotal;
       }
     }
+    if (montosSinDec) total = total.roundToDouble();
     final estado = cot['estado'] ?? 'borrador';
-    final fmt = NumberFormat('#,##0.00', 'es_PE');
+    final totalTxt = formatearMontoCotizacion(total, sinDecimales: montosSinDec);
     final isDrive = estado == 'aprobada' || estado == 'enviada';
     final nroCot = (cot['numero_cotizacion'] ?? '').toString();
     final factura = cot['_factura_sunat'] as Map<String, dynamic>?;
@@ -388,7 +401,7 @@ class _CotCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Row(children: [
-            Text('${fmt.format(total)} S/',
+            Text('$totalTxt S/',
                 style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w900, color: AppColors.primary)),
             const SizedBox(width: 8),
             if (isDrive)

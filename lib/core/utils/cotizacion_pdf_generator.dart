@@ -7,8 +7,23 @@ import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
-/// Función utilitaria para parsear detalles JSON o List<dynamic>
-List<String> parseDetalles(dynamic raw) {
+/// Modo de visualización y cálculo de decimales en Cotizaciones
+enum ModoDecimalesCotizacion {
+  /// Por defecto: NO redondea cantidades (ej. 2.5457 queda 2.5457) y muestra montos con decimales
+  conDecimales,
+
+  /// Caso especial: Redondea tanto cantidades como montos a enteros sin decimales
+  sinDecimalesTodo,
+
+  /// Caso especial: Mantiene cantidad con sus decimales exactos, pero redondea los montos (S/) sin decimales
+  sinDecimalesSoloMontos,
+}
+
+const String _kMetaQtyPrefix = '__META_QTY__:';
+const String _kMetaPricePrefix = '__META_PRICE__:';
+const String _kMetaDecModePrefix = '__META_DEC_MODE__:';
+
+List<String> _rawDetallesList(dynamic raw) {
   if (raw == null) return [];
   if (raw is List) {
     return raw.map((e) => e?.toString() ?? '').where((s) => s.trim().isNotEmpty).toList();
@@ -30,6 +45,111 @@ List<String> parseDetalles(dynamic raw) {
     return [trimmed];
   }
   return [];
+}
+
+/// Función utilitaria para parsear detalles visibles (oculta metadatos internos de precisión)
+List<String> parseDetalles(dynamic raw) {
+  return _rawDetallesList(raw)
+      .where((s) => !s.trim().startsWith('__META_'))
+      .toList();
+}
+
+/// Guarda los detalles visibles junto con la cantidad/precio exactos sin pérdida por numeric(10,2)
+List<String> construirDetallesConMeta({
+  required List<String> detallesVisibles,
+  required double cantidad,
+  required double precioUnitario,
+  ModoDecimalesCotizacion modoDecimales = ModoDecimalesCotizacion.conDecimales,
+}) {
+  final limpios = detallesVisibles
+      .where((s) => s.trim().isNotEmpty && !s.trim().startsWith('__META_'))
+      .toList();
+  return [
+    ...limpios,
+    '$_kMetaQtyPrefix$cantidad',
+    '$_kMetaPricePrefix$precioUnitario',
+    '$_kMetaDecModePrefix${modoDecimales.name}',
+  ];
+}
+
+/// Extrae la cantidad exacta (ej. 2.5457) preservada antes del redondeo de BD
+double extraerCantidadItem(Map<dynamic, dynamic> item) {
+  for (final s in _rawDetallesList(item['detalles'])) {
+    if (s.startsWith(_kMetaQtyPrefix)) {
+      final v = double.tryParse(s.substring(_kMetaQtyPrefix.length));
+      if (v != null) return v;
+    }
+  }
+  return double.tryParse(item['cantidad']?.toString() ?? '0') ?? 0;
+}
+
+/// Extrae el precio unitario exacto preservado antes del redondeo de BD
+double extraerPrecioItem(Map<dynamic, dynamic> item) {
+  for (final s in _rawDetallesList(item['detalles'])) {
+    if (s.startsWith(_kMetaPricePrefix)) {
+      final v = double.tryParse(s.substring(_kMetaPricePrefix.length));
+      if (v != null) return v;
+    }
+  }
+  return double.tryParse(item['precio_unitario']?.toString() ?? '0') ?? 0;
+}
+
+/// Extrae el modo de decimales confirmado en la cotización (por defecto: conDecimales)
+ModoDecimalesCotizacion extraerModoDecimales(List<dynamic>? items) {
+  if (items != null) {
+    for (final rawItem in items) {
+      if (rawItem is Map) {
+        for (final s in _rawDetallesList(rawItem['detalles'])) {
+          if (s.startsWith(_kMetaDecModePrefix)) {
+            final name = s.substring(_kMetaDecModePrefix.length).trim();
+            for (final m in ModoDecimalesCotizacion.values) {
+              if (m.name == name) return m;
+            }
+          }
+        }
+      }
+    }
+  }
+  return ModoDecimalesCotizacion.conDecimales;
+}
+
+/// Formatea cantidades (m³, glb, etc.) SIN redondear sus decimales por defecto (ej. 2.5457 -> "2.5457").
+/// Solo redondea a entero si [sinDecimales] es true.
+String formatearCantidadCotizacion(
+  double valor, {
+  bool sinDecimales = false,
+  int maxDecimales = 6,
+}) {
+  if (sinDecimales) {
+    return valor.round().toString();
+  }
+  if (valor == valor.truncateToDouble()) {
+    return valor.toInt().toString();
+  }
+  String s = valor.toStringAsFixed(maxDecimales);
+  s = s.replaceFirst(RegExp(r'0+$'), '');
+  s = s.replaceFirst(RegExp(r'\.$'), '');
+  return s;
+}
+
+/// Formatea montos en soles según el modo elegido (con decimales vs sin decimales).
+/// Si [preservarDecimalesExtra] es true (ej. precios unitarios como 2.5457), conserva hasta 6 decimales si los tuviera.
+String formatearMontoCotizacion(
+  double valor, {
+  bool sinDecimales = false,
+  bool preservarDecimalesExtra = false,
+  String locale = 'es_PE',
+}) {
+  if (sinDecimales) {
+    return NumberFormat('#,##0', locale).format(valor.round());
+  }
+  if (preservarDecimalesExtra) {
+    final redondeado2 = (valor * 100).roundToDouble() / 100.0;
+    if ((valor - redondeado2).abs() > 0.000001) {
+      return NumberFormat('#,##0.00####', locale).format(valor);
+    }
+  }
+  return NumberFormat('#,##0.00', locale).format(valor);
 }
 
 // ─── Colores corporativos NOVACONCRET (Diseño Elegante Azul/Celeste) ──────────
@@ -90,6 +210,7 @@ class DatosCotizacion {
   final double? subTotalCustom;
   final double? igvMontoCustom;
   final double? totalCustom;
+  final ModoDecimalesCotizacion modoDecimales;
 
   const DatosCotizacion({
     required this.numeroCotizacion,
@@ -114,21 +235,39 @@ class DatosCotizacion {
     this.subTotalCustom,
     this.igvMontoCustom,
     this.totalCustom,
+    this.modoDecimales = ModoDecimalesCotizacion.conDecimales,
   });
 
-  double get itemsTotal => items.fold(0.0, (sum, item) => sum + item.subtotal);
+  bool get _montosSinDecimales =>
+      modoDecimales == ModoDecimalesCotizacion.sinDecimalesTodo ||
+      modoDecimales == ModoDecimalesCotizacion.sinDecimalesSoloMontos;
+
+  bool get _cantidadSinDecimales =>
+      modoDecimales == ModoDecimalesCotizacion.sinDecimalesTodo;
+
+  double _subtotalItemSegunModo(ItemCotizacion item) {
+    final cant = _cantidadSinDecimales ? item.cantidad.roundToDouble() : item.cantidad;
+    final prec = _montosSinDecimales ? item.precioUnitario.roundToDouble() : item.precioUnitario;
+    final raw = item.precioTotal ?? (cant * prec);
+    return _montosSinDecimales ? raw.roundToDouble() : raw;
+  }
+
+  double get itemsTotal => items.fold(0.0, (sum, item) => sum + _subtotalItemSegunModo(item));
 
   /// El precio por M³ ya incluye IGV. Por lo tanto, la suma de los ítems es el Total bruto.
   double get total {
-    if (items.isNotEmpty && totalCustom != null && (totalCustom! - itemsTotal) > 0.05) {
-      return itemsTotal;
-    }
-    return totalCustom ?? itemsTotal;
+    final base = (items.isNotEmpty && totalCustom != null && (totalCustom! - itemsTotal).abs() > 0.05)
+        ? itemsTotal
+        : (totalCustom ?? itemsTotal);
+    return _montosSinDecimales ? base.roundToDouble() : base;
   }
 
   /// Base imponible (Subtotal sin IGV): Total / 1.18
   double get subTotal {
     if (igvPorcentaje <= 0) return total;
+    if (_montosSinDecimales) {
+      return (total / (1 + igvPorcentaje / 100)).roundToDouble();
+    }
     if (subTotalCustom != null && (subTotalCustom! - total).abs() > 0.05 && subTotalCustom! < total) {
       return subTotalCustom!;
     }
@@ -138,6 +277,9 @@ class DatosCotizacion {
   /// Monto de IGV (18%): Total - Subtotal
   double get igvMonto {
     if (igvPorcentaje <= 0) return 0.0;
+    if (_montosSinDecimales) {
+      return (total - subTotal).roundToDouble();
+    }
     if (igvMontoCustom != null && ((subTotal + igvMontoCustom!) - total).abs() <= 0.05) {
       return igvMontoCustom!;
     }
@@ -557,7 +699,14 @@ class CotizacionPdfGenerator {
     pw.Font bold,
     pw.Font regular,
   ) {
-    final fmt = NumberFormat('#,##0.00', 'en_US');
+    final sinDecCant = cot._cantidadSinDecimales;
+    final sinDecMontos = cot._montosSinDecimales;
+    String fmtMonto(double v, {bool extraDec = false}) => formatearMontoCotizacion(
+          v,
+          sinDecimales: sinDecMontos,
+          preservarDecimalesExtra: extraDec,
+          locale: 'en_US',
+        );
 
     const colWidths = [
       pw.FlexColumnWidth(0.7), // Item
@@ -686,12 +835,12 @@ class CotizacionPdfGenerator {
                     ),
                   ),
 
-                  // Cantidad
+                  // Cantidad (respeta todos los decimales ingresados, ej. 2.5457, salvo modo sin decimales)
                   pw.Container(
                     padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 6),
                     alignment: pw.Alignment.center,
                     child: pw.Text(
-                      item.cantidad % 1 == 0 ? item.cantidad.toInt().toString() : item.cantidad.toStringAsFixed(1),
+                      formatearCantidadCotizacion(item.cantidad, sinDecimales: sinDecCant),
                       style: pw.TextStyle(font: bold, fontSize: 7.5, color: _negro),
                     ),
                   ),
@@ -711,7 +860,7 @@ class CotizacionPdfGenerator {
                     padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 6),
                     alignment: pw.Alignment.centerRight,
                     child: pw.Text(
-                      'S/ ${fmt.format(item.precioUnitario)}',
+                      'S/ ${fmtMonto(item.precioUnitario, extraDec: true)}',
                       style: pw.TextStyle(font: regular, fontSize: 7.5, color: _negro),
                     ),
                   ),
@@ -721,7 +870,7 @@ class CotizacionPdfGenerator {
                     padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 6),
                     alignment: pw.Alignment.centerRight,
                     child: pw.Text(
-                      'S/ ${fmt.format(item.subtotal)}',
+                      'S/ ${fmtMonto(cot._subtotalItemSegunModo(item))}',
                       style: pw.TextStyle(font: bold, fontSize: 7.5, color: _negro),
                     ),
                   ),
@@ -745,7 +894,7 @@ class CotizacionPdfGenerator {
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     children: [
                       pw.Text('Sub Total:', style: pw.TextStyle(font: bold, fontSize: 8, color: _grisTexto)),
-                      pw.Text('S/ ${fmt.format(cot.subTotal)}', style: pw.TextStyle(font: bold, fontSize: 8, color: _negro)),
+                      pw.Text('S/ ${fmtMonto(cot.subTotal)}', style: pw.TextStyle(font: bold, fontSize: 8, color: _negro)),
                     ],
                   ),
                 ),
@@ -758,7 +907,7 @@ class CotizacionPdfGenerator {
                         'IGV (${cot.igvPorcentaje.toStringAsFixed(0)}%):',
                         style: pw.TextStyle(font: bold, fontSize: 8, color: _grisTexto),
                       ),
-                      pw.Text('S/ ${fmt.format(cot.igvMonto)}', style: pw.TextStyle(font: bold, fontSize: 8, color: _negro)),
+                      pw.Text('S/ ${fmtMonto(cot.igvMonto)}', style: pw.TextStyle(font: bold, fontSize: 8, color: _negro)),
                     ],
                   ),
                 ),
@@ -775,7 +924,7 @@ class CotizacionPdfGenerator {
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     children: [
                       pw.Text('Total:', style: pw.TextStyle(font: bold, fontSize: 9.5, color: _azulOscuro)),
-                      pw.Text('S/ ${fmt.format(cot.total)}', style: pw.TextStyle(font: bold, fontSize: 9.5, color: _azulOscuro)),
+                      pw.Text('S/ ${fmtMonto(cot.total)}', style: pw.TextStyle(font: bold, fontSize: 9.5, color: _azulOscuro)),
                     ],
                   ),
                 ),
@@ -1119,7 +1268,7 @@ class CotizacionPdfGenerator {
                         mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                         children: [
                           pw.Text('Cuenta Corriente BCP:', style: pw.TextStyle(font: bold, fontSize: 7.2, color: _negro)),
-                          pw.Text('215-7214815-0-34', style: pw.TextStyle(font: bold, fontSize: 7.2, color: _azulOscuro)),
+                          pw.Text('215-8013634-0-13', style: pw.TextStyle(font: bold, fontSize: 7.2, color: _azulOscuro)),
                         ],
                       ),
                       pw.SizedBox(height: 2.5),
@@ -1127,7 +1276,7 @@ class CotizacionPdfGenerator {
                         mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                         children: [
                           pw.Text('CCI BCP:', style: pw.TextStyle(font: bold, fontSize: 7.2, color: _negro)),
-                          pw.Text('002-2150072148150342-4', style: pw.TextStyle(font: bold, fontSize: 7.2, color: _azulOscuro)),
+                          pw.Text('002-2150080136340132-2', style: pw.TextStyle(font: bold, fontSize: 7.2, color: _azulOscuro)),
                         ],
                       ),
                       pw.SizedBox(height: 2.5),

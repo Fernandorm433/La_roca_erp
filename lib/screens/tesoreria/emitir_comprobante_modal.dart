@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme/app_colors.dart';
+import '../../core/utils/cotizacion_pdf_generator.dart';
 import '../../core/utils/sunat_pdf_generator.dart';
 import '../../services/sunat_service.dart';
 
@@ -130,7 +131,7 @@ class _EmitirComprobanteModalState extends State<EmitirComprobanteModal> {
     double v = 0;
     for (final it in _items) {
       if ((it['tipo'] ?? 'concreto').toString().toLowerCase().contains('concreto')) {
-        v += double.tryParse(it['cantidad']?.toString() ?? '0') ?? 0;
+        v += it is Map ? extraerCantidadItem(it) : (double.tryParse(it['cantidad']?.toString() ?? '0') ?? 0);
       }
     }
     if (v <= 0 && widget.ventaFallback != null) {
@@ -144,7 +145,8 @@ class _EmitirComprobanteModalState extends State<EmitirComprobanteModal> {
         .where((it) => (it['tipo'] ?? 'concreto').toString().toLowerCase().contains('concreto'))
         .toList();
     if (concretoItems.isEmpty) return 0;
-    return double.tryParse(concretoItems.first['precio_unitario']?.toString() ?? '0') ?? 0;
+    final first = concretoItems.first;
+    return first is Map ? extraerPrecioItem(first) : (double.tryParse(first['precio_unitario']?.toString() ?? '0') ?? 0);
   }
 
   Future<void> _inicializar() async {
